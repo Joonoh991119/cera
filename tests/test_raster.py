@@ -6,6 +6,7 @@ import copy
 import importlib.util
 import json
 import math
+import random
 import struct
 import time
 import unittest
@@ -247,6 +248,322 @@ class RasterR3(unittest.TestCase):
         with self.assertRaises(rs.RasterTimeout):
             rs.render(heavy, max_edge=1568, scale=4, budget_s=0.05)
         self.assertLess(time.time() - t0, 0.5)
+
+
+def pen(region, sw):
+    """The fixture formula region drawn with pen width sw (as p5a drew F1t-F4t at 4 and F1-F4 at 1.5)."""
+    return [dict(e, strokeWidth=sw, simulatePressure=True) for e in copy.deepcopy(rs.pick(FIX["elements"], ids=FIX["regions"][region])[0])]
+
+
+def stroke_px(rows):
+    """Median over ink pixels of the shorter of its horizontal and vertical ink runs (>= the true width on curves)."""
+    h, w = len(rows), len(rows[0])
+    ink = [[v < 128 for v in r] for r in rows]
+    hr = [[0] * w for _ in range(h)]
+    for y in range(h):
+        x = 0
+        while x < w:
+            if ink[y][x]:
+                x1 = x
+                while x1 < w and ink[y][x1]:
+                    x1 += 1
+                for k in range(x, x1):
+                    hr[y][k] = x1 - x
+                x = x1
+            else:
+                x += 1
+    runs = []
+    for x in range(w):
+        y = 0
+        while y < h:
+            if ink[y][x]:
+                y1 = y
+                while y1 < h and ink[y1][x]:
+                    y1 += 1
+                runs += [min(hr[k][x], y1 - y) for k in range(y, y1)]
+                y = y1
+            else:
+                y += 1
+    runs.sort()
+    return runs[len(runs) // 2] if runs else 0
+
+
+def _line(pts, d=1.4):
+    out = []
+    for a, b in zip(pts, pts[1:]):
+        n = max(1, int(math.hypot(b[0] - a[0], b[1] - a[1]) / d))
+        seg = [[a[0] + (b[0] - a[0]) * k / n, a[1] + (b[1] - a[1]) * k / n] for k in range(n + 1)]
+        out += seg if not out else seg[1:]
+    return out
+
+
+def _circle(cx, cy, r, d=1.4):
+    n = max(8, int(2 * math.pi * r / d))
+    return [[cx + r * math.cos(2 * math.pi * k / n), cy + r * math.sin(2 * math.pi * k / n)] for k in range(n + 1)]
+
+
+HANGUL = [  # 한 글 수 식, each syllable 40 x 40, written jamo by jamo (review r1, fable b2)
+    [_line([(8, 4), (20, 4)]), _line([(2, 10), (26, 10)]), _circle(14, 20, 6), _line([(32, 0), (32, 30)]), _line([(32, 14), (40, 14)]),
+     _line([(6, 30), (6, 40), (34, 40)])],
+    [_line([(6, 2), (30, 2), (28, 12)]), _line([(0, 18), (40, 18)]), _line([(6, 24), (30, 24), (30, 30), (6, 30), (6, 38), (32, 38)])],
+    [_line([(20, 2), (6, 16)]), _line([(20, 4), (34, 16)]), _line([(0, 22), (40, 22)]), _line([(20, 22), (20, 40)])],
+    [_line([(14, 2), (4, 16)]), _line([(14, 4), (24, 16)]), _line([(34, 0), (34, 22)]), _line([(6, 26), (32, 26), (30, 40)])]]
+
+
+def hangul(sw=1.5, x=0, y=0, scale=1.0, **kw):
+    """'한글수식' as pen strokes, syllables 40 x scale tall."""
+    out = []
+    for k, syl in enumerate(HANGUL):
+        for pts in syl:
+            out.append(el(id="h%d" % len(out), type="freedraw", x=x + 60 * k * scale, y=y, strokeWidth=sw, simulatePressure=True,
+                          points=[[a * scale, b * scale] for a, b in pts], **kw))
+    return out
+
+
+def cursive(sw=1.5):
+    """Joined writing 25 tall: one long stroke per word plus short t-bars (review r1, opus r2)."""
+    s = [el(id="w%d" % i, type="freedraw", x=x, y=0, strokeWidth=sw, points=[[k * 8, (k % 2) * 25] for k in range(n)])
+         for i, (x, n) in enumerate(((0, 25), (220, 22), (420, 22)))]
+    return s + [el(id="t%d" % j, type="freedraw", x=x, y=8, strokeWidth=sw, points=[[0, 0], [9, 0]]) for j, x in enumerate((30, 60, 240, 440))]
+
+
+def korean(scale=1.0):
+    """'한국어' 30 x scale tall with small gaps between the jamo, as people leave them (review r1, opus r2)."""
+    def circ(d):
+        return [[d / 2 + d / 2 * math.cos(2 * math.pi * k / 12), d / 2 + d / 2 * math.sin(2 * math.pi * k / 12)] for k in range(13)]
+    parts = [(4, 0, [[0, 0], [6, 0]]), (0, 4, [[0, 0], [14, 0]]), (2, 7, circ(9)), (19, 0, [[0, 0], [0, 20]]), (19, 9, [[0, 0], [5, 0]]),
+             (3, 21, [[0, 0], [0, 8], [16, 8]]), (32, 0, [[0, 0], [20, 0], [20, 8]]), (30, 12, [[0, 0], [26, 0]]), (43, 12, [[0, 0], [0, 6]]),
+             (34, 20, [[0, 0], [18, 0], [18, 9]]), (62, 6, circ(11)), (76, 11, [[0, 0], [5, 0]]), (82, 0, [[0, 0], [0, 28]])]
+    return [el(id="k%d" % i, type="freedraw", x=x * scale, y=y * scale, strokeWidth=1.5, points=[[a * scale, b * scale] for a, b in p])
+            for i, (x, y, p) in enumerate(parts)]
+
+
+def graph(sw=1.5):
+    """The fixture's hand-drawn graph, pen strokes only: 5 circles (64 x 60) with a letter (about 30 tall) in each and 6 edges.
+    -> (strokes, board boxes (x0, y0, x1, y1) of the 5 letters)."""
+    els = [dict(copy.deepcopy(e), strokeWidth=sw, simulatePressure=True) for e in rs.pick(FIX["elements"], ids=FIX["regions"]["graph"])[0]
+           if e["type"] == "freedraw"]
+    circles = [rs._point_box(e) for e in els if 55 <= e["width"] <= 70 and 55 <= e["height"] <= 70]
+    letters = []
+    for c in circles:
+        inner = [rs._point_box(e) for e in els if max(e["width"], e["height"]) < 40 and c[0] < e["x"] < c[2] and c[1] < e["y"] < c[3]]
+        letters.append((min(b[0] for b in inner), min(b[1] for b in inner), max(b[2] for b in inner), max(b[3] for b in inner)))
+    return els, letters
+
+
+def boxes(sw=1.5, w=170, h=80, gap=90, n=3):
+    """n hand-drawn boxes with arrows between them and a Hangul label 24 tall in each (review r2, fable b1: n = 3).
+    -> (strokes, board boxes of the labels' syllables)."""
+    els, syl, cnt = [], [], [0]
+
+    def fd(pts):
+        cnt[0] += 1
+        return el(id="bx%d" % cnt[0], type="freedraw", x=pts[0][0], y=pts[0][1], strokeWidth=sw, simulatePressure=True,
+                  points=[[p[0] - pts[0][0], p[1] - pts[0][1]] for p in pts])
+    for k in range(n):
+        x = k * (w + gap)
+        els.append(fd(_line([(x, 0), (x + w, 0), (x + w, h), (x, h), (x, 0)])))
+        for j, s in enumerate(HANGUL[:2]):   # two syllables, 40 x 0.6 = 24 tall
+            els += [fd([(x + 30 + 36 * j + a * 0.6, 28 + b * 0.6) for a, b in pts]) for pts in s]
+            syl.append((x + 30 + 36 * j, 28, x + 30 + 36 * j + 24, 28 + 24))
+        if k < n - 1:
+            els.append(fd(_line([(x + w + 5, h / 2), (x + w + gap - 5, h / 2)])))
+            els.append(fd(_line([(x + w + gap - 17, h / 2 - 8), (x + w + gap - 5, h / 2), (x + w + gap - 17, h / 2 + 8)])))
+    return els, syl
+
+
+def node(d=120, label_scale=0.7):
+    """One hand-drawn circle (diameter d) around a '한국어' label 30 x label_scale tall (review r2, opus r2_lh)."""
+    c = el(id="c", type="freedraw", x=0, y=0, strokeWidth=1.5, points=[[d / 2 + d / 2 * math.cos(k / 4), d / 2 + d / 2 * math.sin(k / 4)] for k in range(26)])
+    return [c] + [dict(e, id="n" + e["id"], x=e["x"] + d / 4, y=e["y"] + d * 0.375) for e in korean(label_scale)]
+
+
+def _fd(i, pts, sw=1.5):
+    return el(id=i, type="freedraw", x=pts[0][0], y=pts[0][1], strokeWidth=sw, simulatePressure=True,
+              points=[[p[0] - pts[0][0], p[1] - pts[0][1]] for p in pts])
+
+
+def k4(sw=1.5, letter="digits"):
+    """Review r3 (opus r3_graphs): 4 circles (d 70) with one label 30 tall each and all 6 edges, rim to rim — more edges than letter
+    strokes. letter: "digits" (1-4, one stroke each) or "A" (two strokes). -> (strokes, board boxes of the labels)."""
+    C = [(0, 0), (300, 0), (0, 300), (300, 300)]
+    digits = [[[(0, 6), (8, 0), (8, 30)]], [[(0, 4), (8, 0), (16, 8), (0, 30), (16, 30)]], [[(0, 0), (16, 6), (4, 14), (16, 22), (0, 30)]],
+              [[(12, 30), (12, 0), (0, 20), (16, 20)]]]
+    a = [[(0, 30), (8, 0), (16, 30)], [(3, 15), (13, 17)]]
+    els, boxes = [], []
+    for k, (x, y) in enumerate(C):
+        els.append(_fd("c%d" % k, [(x + 35 * math.cos(2 * math.pi * j / 24), y + 35 * math.sin(2 * math.pi * j / 24)) for j in range(25)], sw))
+        for j, pts in enumerate(digits[k] if letter == "digits" else a):
+            els.append(_fd("L%d%d" % (k, j), [(x - 8 + px, y - 15 + py) for px, py in pts], sw))
+        boxes.append((x - 8, y - 15, x + 8, y + 15))
+    for i in range(4):
+        for j in range(i + 1, 4):
+            (x0, y0), (x1, y1) = C[i], C[j]
+            d = math.hypot(x1 - x0, y1 - y0)
+            ux, uy = (x1 - x0) / d, (y1 - y0) / d
+            els.append(_fd("e%d%d" % (i, j), _line([(x0 + 36 * ux, y0 + 36 * uy), (x1 - 36 * ux, y1 - 36 * uy)]), sw))
+    return els, boxes
+
+
+def brace_system(sw=1.5, h=40):
+    """Review r3 (fable a6): a system of equations { x + x = o / x - x = o with letters h tall and a brace 2.4 h tall (a tall narrow
+    stroke touching the letters). -> (strokes, board boxes of the x / o letters)."""
+    n = [0]
+
+    def fd(pts):
+        n[0] += 1
+        return _fd("s%d" % n[0], pts, sw)
+
+    def x_(x, y):
+        return [fd(_line([(x, y), (x + 0.6 * h, y + h)])), fd(_line([(x + 0.6 * h, y), (x, y + h)]))]
+
+    def o_(x, y):
+        w = 0.7 * h
+        return [fd([(x + w / 2 + w / 2 * math.cos(k / 6), y + h / 2 + h / 2 * math.sin(k / 6)) for k in range(40)])]
+
+    def bar(x, y, w):
+        return [fd(_line([(x, y), (x + w, y + 1)]))]
+    b = 2.4 * h
+    w = 0.1 * b
+    els = [fd(_line([(w, 0), (w / 2, 0.05 * b), (w / 2, 0.45 * b), (0, 0.5 * b), (w / 2, 0.55 * b), (w / 2, 0.95 * b), (w, b)]))]
+    boxes = []
+    for r in range(2):
+        y = r * 1.4 * h
+        els += x_(20, y) + bar(55, y + h / 2, 0.6 * h)   # + in the first row, - in the second
+        if r == 0:
+            els.append(fd(_line([(55 + 0.3 * h, y + 0.2 * h), (56 + 0.3 * h, y + 0.8 * h)])))
+        els += x_(90, y) + bar(125, y + 0.38 * h, 0.5 * h) + bar(125, y + 0.62 * h, 0.5 * h) + o_(155, y)
+        boxes += [(20, y, 20 + 0.6 * h, y + h), (90, y, 90 + 0.6 * h, y + h), (155, y, 155 + 0.7 * h, y + h)]
+    return els, boxes
+
+
+def head_scale(els):
+    """The scale HEAD's default snapshot used for these strokes (56 / char_height, 0.25-4)."""
+    ch = rs.char_height(els)
+    return min(4.0, max(0.25, 56 / ch)) if ch else None
+
+
+def ink_height(out, box, rows=None):
+    """Ink height in px of the letter whose board box (from its points) is box = (x0, y0, x1, y1), measured on the picture: the first
+    and last rows with ink in the letter's columns, within the box and a margin of 0.2 x its height (the pen width; a circle or box
+    drawn around the letter stays outside)."""
+    rows = rows if rows is not None else decode(out["png"])[2]
+    s, m = out["scale"], 0.2 * (box[3] - box[1])
+    px0, px1 = max(0, int((box[0] - out["x0"]) * s)), int((box[2] - out["x0"]) * s) + 1
+    py0, py1 = max(0, int((box[1] - m - out["y0"]) * s)), min(len(rows), int((box[3] + m - out["y0"]) * s) + 1)
+    inked = [y for y in range(py0, py1) if any(v < 128 for v in rows[y][px0:px1])]
+    return inked[-1] - inked[0] + 1 if inked else 0
+
+
+class ThinPen(unittest.TestCase):
+    """09 plan WP-9 (r1 decision R3): the letter height of handwriting from its points, strokes of one letter counted together,
+    and the thin render (pen at most PEN_THIN x letter height; highlighters stay light)."""
+
+    def test_letter_height_of_multi_stroke_letters(self):
+        for scale in (1.0, 0.75, 1.25):
+            lh = rs.pen_letter_height(hangul(scale=scale))
+            self.assertTrue(30 * scale <= lh <= 50 * scale, (scale, lh))
+        self.assertTrue(20 <= rs.pen_letter_height(cursive()) <= 31)
+        for scale in (1.0, 1.5):   # jamo that do not touch still count as one syllable
+            self.assertTrue(22 * scale <= rs.pen_letter_height(korean(scale)) <= 38 * scale, scale)
+        for r in ("F2", "F2t"):   # a fraction (bar between two rows) is no taller than its tallest glyph
+            f = rs.pick(FIX["elements"], ids=FIX["regions"][r])[0]
+            tallest = max(b[3] - b[1] for b in (rs._point_box(e) for e in f) if b[3] - b[1] > 0.1 * (b[2] - b[0]))
+            self.assertLessEqual(rs.pen_letter_height(f), tallest, r)
+        for r in ("F1", "F2", "F3", "F4"):   # the 07 formulas: not far from the stroke-box median used for the scale before
+            f = rs.pick(FIX["elements"], ids=FIX["regions"][r])[0]
+            self.assertTrue(0.6 * rs.char_height(f) <= rs.pen_letter_height(f) <= 1.6 * rs.char_height(f), r)
+
+    def test_letter_height_beside_hand_drawn_shapes(self):
+        """Review r2 (S1): circles, boxes and edges drawn with the pen are not part of the letters they hold or touch — the letter
+        height is 0.7-1.4 x the letters' own height (it was the shapes' height: graph 218, a node 120)."""
+        for sw in (1.5, 4):
+            els, letters = graph(sw)
+            true = sorted(b[3] - b[1] for b in letters)[2]
+            lh = rs.pen_letter_height(els)
+            self.assertTrue(0.7 * true <= lh <= 1.4 * true, (sw, lh, true))
+            els, syl = boxes(sw)
+            lh = rs.pen_letter_height(els)
+            self.assertTrue(0.7 * 24 <= lh <= 1.4 * 24, (sw, lh))
+        lab = node()[1:]
+        lh = rs.pen_letter_height(node())
+        self.assertTrue(0.7 * rs.pen_letter_height(lab) <= lh <= 1.4 * rs.pen_letter_height(lab), lh)
+        self.assertEqual(rs.pen_letter_height(boxes(1.5)[0][:1]), 80)   # a box alone: its own height
+
+    def test_letter_height_of_many_strokes_is_quick_and_the_same_each_time(self):
+        """Review r2 (S4): it was the square of the stroke count (18400 strokes 7.9 s). Many strokes: measured on an even sample,
+        0.3 s at most for 18000 strokes (3.9), the same value for the same input."""
+        base = [e for e in FIX["elements"] if e["type"] == "freedraw"]
+        els = [dict(base[i % len(base)], id="s%d" % i, x=base[i % len(base)]["x"] + (i // len(base)) * 900) for i in range(18000)]
+        t0 = time.time()
+        lh = rs.pen_letter_height(els)
+        self.assertLess(time.time() - t0, 0.3)
+        self.assertEqual(lh, rs.pen_letter_height(els))
+        one = rs.pen_letter_height(base)
+        self.assertTrue(0.8 * one <= lh <= 1.25 * one, (lh, one))   # the sample measures what the whole set holds
+
+    def test_letter_height_sample_is_fixed(self):
+        """Review r3 (T3): strokes of mixed heights give one fixed value from the fixed-seed sample of LH_SAMPLE strokes — not the value of
+        all of them, not another sample (a seedless or unsampled version measures something else)."""
+        r = random.Random(7)
+        els = [el(id="m%d" % i, type="freedraw", x=100 * (i % 50), y=200 * (i // 50), points=[[0, 0], [2, round(r.uniform(10, 60), 1)]])
+               for i in range(2000)]
+        self.assertEqual(rs.pen_letter_height(els), 43.0)
+        self.assertLessEqual(rs.LH_SAMPLE, 500)
+
+    def test_letter_height_is_the_two_thirds_quantile(self):
+        """One step leaves stacked jamo (글: ㄱ over ㅡ over ㄹ) short, so the height is the 2/3 quantile of the strokes' groups, not the
+        median (review r2: boxes labelled '한글' measured 15.6 for 24) nor the tallest."""
+        apart = [el(id="q%d" % k, type="freedraw", x=100 * k, y=0, points=[[0, 0], [2, h]]) for k, h in enumerate((10, 20, 30, 40, 50, 60))]
+        self.assertEqual(rs.pen_letter_height(apart), 50)
+        self.assertEqual(rs.pen_letter_height(list(reversed(apart))), 50)
+
+    def test_letter_height_ignores_the_stroke_width(self):
+        for sw in (1, 4, 8, 16):
+            self.assertEqual(rs.pen_letter_height(hangul(sw=sw)), rs.pen_letter_height(hangul(sw=1.5)))
+
+    def test_one_or_two_strokes(self):
+        self.assertEqual(rs.pen_letter_height([el(id="a", type="freedraw", strokeWidth=4, points=[[0, 0], [10, 30]])]), 30)
+        two = [el(id="a", type="freedraw", points=[[0, 0], [0, 30]]), el(id="b", type="freedraw", x=3, y=10, points=[[0, 0], [12, 0]])]
+        self.assertEqual(rs.pen_letter_height(two), 30)
+        self.assertIsNone(rs.pen_letter_height([el(id="f", type="freedraw", points=[[0, 0], [300, 1]])]))   # a flat line: no letters
+        self.assertIsNone(rs.pen_letter_height([]))
+        self.assertIsNone(rs.pen_letter_height([el(id="d", type="freedraw", points=[[0, 0], [1, 3], [2, 0]])]))   # 4 or less: no letters
+
+    def test_thin_render_caps_the_pen(self):
+        """pen_max (board units, radius) caps freedraw only; without it the picture is the same as before."""
+        f = pen("F2t", 4)
+        ch = rs.char_height(f)
+        plain = rs.render(f, max_edge=1568, scale=56 / ch)
+        thin = rs.render(f, max_edge=1568, scale=56 / ch, pen_max=rs.PEN_THIN * rs.pen_letter_height(f))
+        self.assertEqual(plain["png"], rs.render(f, max_edge=1568, scale=56 / ch, pen_max=None)["png"])
+        lh_px = rs.pen_letter_height(f) * thin["scale"]
+        self.assertLessEqual(stroke_px(decode(thin["png"])[2]) / lh_px, 0.35)
+        f8 = pen("F2t", 8)   # a pen this wide is capped: thinner than the plain raster
+        lh8 = rs.pen_letter_height(f8)
+        self.assertLess(stroke_px(decode(rs.render(f8, scale=56 / lh8, pen_max=rs.PEN_THIN * lh8)["png"])[2]),
+                        stroke_px(decode(rs.render(f8, scale=56 / lh8)["png"])[2]) * 0.8)
+        for sw in (4, 8):   # the cap is PEN_THIN: stroke about 0.16 x letter (0.25 would read heavy)
+            h = hangul(sw=sw)
+            lh = rs.pen_letter_height(h)
+            px = stroke_px(decode(rs.render(h, scale=56 / lh, pen_max=rs.PEN_THIN * lh)["png"])[2]) / 56
+            self.assertTrue(0.08 <= px <= 0.2, (sw, px))
+        box = [el(id="b", type="rectangle", x=0, y=0, width=50, height=50, strokeWidth=4)]
+        self.assertEqual(rs.render(box, pen_max=0.1)["png"], rs.render(box)["png"])   # shapes keep their width
+
+    def test_thin_render_keeps_a_highlighter_light(self):
+        """A see-through stroke (highlighter, opacity 50) across the letters must not turn into a dark thin line (a strike-through)."""
+        f = hangul()
+        hl = el(id="hl", type="freedraw", x=0, y=20, strokeWidth=10, opacity=50, points=[[0, 0], [220, 0]])
+        out = rs.render(f + [hl], scale=2, pen_max=rs.PEN_THIN * rs.pen_letter_height(f))
+        rows = decode(out["png"])[2]
+        y = int((20 - out["y0"]) * out["scale"])
+        x = int((50 - out["x0"]) * out["scale"])   # between syllables 1 and 2: only the highlighter
+        self.assertGreater(rows[y][x], 150)
+        self.assertLess(rows[y][x], 250)
+        band = [k for k in range(len(rows)) if rows[k][x] < 250]   # it keeps its width (pen 10: about 30 board units), only lighter
+        self.assertGreaterEqual(len(band), 20 * out["scale"], len(band))
+        self.assertEqual(rs.render([hl], scale=2)["png"], rs.render([dict(hl, opacity=100)], scale=2)["png"])   # no pen_max: as before
 
 
 if __name__ == "__main__":

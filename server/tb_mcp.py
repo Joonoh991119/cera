@@ -2533,13 +2533,13 @@ class Tools:
                     pass
         return p
 
-    def _raster(self, picked, frame, region, max_edge, want, pad, mono, cancelled) -> Tuple[dict, str]:
+    def _raster(self, picked, frame, region, max_edge, want, pad, mono, cancelled, pen_max=None) -> Tuple[dict, str]:
         """Server raster within the time budget and the byte cap: on a timeout one retry at a smaller size, then an error. -> (out, note)."""
         note, edge, budget = "", max_edge, SNAP_RASTER_S
         for attempt in range(6):
             try:
                 out = rs.render(picked, max_edge=edge, scale=want, pad=pad, mono=mono, frame=frame, crop=region, budget_s=budget,
-                                cancelled=cancelled)
+                                cancelled=cancelled, pen_max=pen_max)
             except rs.RasterTimeout as e:
                 if cancelled() or attempt or edge <= 256:
                     raise ToolError(T(f"서버 래스터가 너무 오래 걸린다({e}) — ids · region 으로 좁힌다",
@@ -2627,7 +2627,22 @@ class Tools:
         ch = rs.char_height(picked)
         want = min(4.0, max(0.25, SNAP_LETTER_PX / ch)) if ch else None
         out, why, renderer, notes = None, "", "server", []
-        if mode != "server":
+        # WP-9: handwriting alone (only pen strokes, one dark ink) is drawn by the server with thin lines — the tab draws the real pen width
+        # and letters run together. Letters about SNAP_LETTER_PX tall from the strokes' points, never smaller than the usual scale drew
+        # them (review r3: the guess can be wrong); the pen cap follows the smaller of the two guesses.
+        # A page frame is the ground, not content (review r2): it is still drawn and cut to as before.
+        content = [e for e in picked if not rs.is_page(e)]
+        thin = mode == "auto" and mono is True and bool(content) and all(e.get("type") == "freedraw" for e in content)
+        pen_max = None
+        if thin:
+            lh = rs.pen_letter_height(content)
+            if lh:
+                pen_max = rs.PEN_THIN * min(lh, rs.char_height(content, points=True) or rs.pen_stroke_height(content) or lh)
+                # the usual scale had no letter height (a few long strokes): it filled max_edge, and so does this one (confirm round r4)
+                want = min(4.0, max(0.25, SNAP_LETTER_PX / lh, want)) if want else None
+            else:   # a dot or a flat line, no letters to measure against: as thin as the default pen
+                pen_max = rs.PEN_PLAIN
+        if mode != "server" and not thin:
             deadline = time.time() + (SNAP_TAB_WAIT if mode == "auto" else SNAP_TAB_WAIT_FORCED)   # the presence query counts too
             humans = self._humans(c, bid, d, deadline - time.time())
             if humans:
@@ -2674,7 +2689,10 @@ class Tools:
         if cancelled():
             raise ToolError(T("취소됨", "Cancelled"))
         if out is None:
-            out, note = self._raster(picked, frame, region, max_edge, want, pad, mono, cancelled)
+            out, note = self._raster(picked, frame, region, max_edge, want, pad, mono, cancelled, pen_max)
+            if thin:
+                notes.append(T('손글씨만 있어서 획을 가늘게 그렸다 — 사람 화면의 굵기는 render:"tab", 색은 mono:false(둘 다 열린 탭이 있어야 한다)',
+                               'Handwriting only, so the strokes are drawn thin — for the width people see, render:"tab"; for colours, mono:false (both need an open tab)'))
             if note:
                 notes.append(note)
         path = self._save_snapshot(sid, c, bid, out["png"])
@@ -3006,12 +3024,15 @@ def tool_defs(remote: bool) -> List[dict]:
          "description": T("보드(또는 고른 것 · 영역 · 장)를 PNG 그림으로 돌려준다 — 손글씨 · 손그림을 읽을 때 쓴다. "
                           "결과: 글(렌더러 · 그림 픽셀 → 보드 좌표 변환식 · 담긴 글과 위치 · PNG 파일 경로) + image. "
                           "render:\"auto\"(기본)는 사람 편집 탭이 있으면 그 탭이 그린다(사람 화면과 같음, 6초까지), 없으면 서버 래스터"
-                          "(획 · 도형 · 화살표, 글은 회색 막대 — 글 내용은 결과 글에). 그림이 안 보이는 클라이언트는 글의 파일 경로를 그림 보기 도구로 연다. "
+                          "(획 · 도형 · 화살표, 글은 회색 막대 — 글 내용은 결과 글에). 손글씨(펜 획)만 찍으면(장 틀은 세지 않는다) 서버가 가늘게 그린다 — 사람 화면의 굵기는 render:\"tab\", 색은 mono:false(둘 다 열린 탭이 있어야 한다). 글 · 도형과 섞이면 탭이 실제 굵기로 그리니 "
+                          "글자가 붙어 보이면 그 획만 ids 로 다시 찍거나 render:\"server\". 그림이 안 보이는 클라이언트는 글의 파일 경로를 그림 보기 도구로 연다. "
                           "고르기: ids · selection:true(사람이 최근 고른 것, who 로 사람 지정) · region{x,y,w,h} · page · request(요청 rid) 중 하나, 없으면 보드 전체.",
                           "Returns the board (or a selection / region / page) as a PNG image — use it to read handwriting and hand drawings. "
                           "Result: text (renderer, pixel → board coordinate formula, the text it holds with positions, the PNG file path) + image. "
                           "render:\"auto\" (default) has a person's edit tab draw it when one is open (same as people see, up to 6 s), otherwise the server raster "
-                          "(strokes, shapes, arrows; text as gray bars — the words are in the result text). A client that shows no image opens the file path with an image tool. "
+                          "(strokes, shapes, arrows; text as gray bars — the words are in the result text). Handwriting alone (only pen strokes; a page frame does not count) is drawn thin "
+                          "by the server — the width people see: render:\"tab\", colours: mono:false (both need an open tab). Mixed with text or shapes, the tab draws the real width; if letters run together, take just those strokes (ids) "
+                          "again or use render:\"server\". A client that shows no image opens the file path with an image tool. "
                           "Choose one of ids · selection:true (what a person selected lately; who picks the person) · region{x,y,w,h} · page · request (a request rid); none = the whole board."),
          "inputSchema": obj({"site": SITE, "board": BOARD, "ids": {"type": "array", "items": {"type": "string"}, "maxItems": 2000},
                              "selection": {"type": "boolean", "description": T("사람이 최근(60초) 고른 것", "What a person selected in the last 60 s")},

@@ -1340,9 +1340,9 @@ class Wp3(Base):
         self.assertTrue(0.25 <= seen[0]["scale"] <= 4 and seen[0]["mono"] is True and seen[0]["max_edge"] == 1024)
         self.assertIn("renderer: server", self.check_image(self.snap({"render": "server", "ids": self.regions["F1"]}))[0])
         done()
-        # a tab that is present but never answers: auto falls back to the server raster after 6 s
+        # a tab that is present but never answers: auto falls back to the server raster after 6 s (flow: strokes and text, so auto asks the tab)
         t = time.time()
-        text = self.check_image(self.snap({"ids": self.regions["F1"]}))[0]
+        text = self.check_image(self.snap({"ids": self.regions["flow"]}))[0]
         self.assertTrue(5.5 < time.time() - t < 8, time.time() - t)
         self.assertIn("renderer: server", text)
         self.assertIn("탭 대신 서버로 그림", text)
@@ -1350,7 +1350,7 @@ class Wp3(Base):
     def test_r1_tab_picture_over_max_edge_is_refused(self):
         """r1: a valid PNG wider than max_edge from a tab is not passed on (retry smaller, then the server raster)."""
         seen, _ = self.fake_tab("oversize")
-        text, png, _ = self.check_image(self.snap({"ids": self.regions["F1"], "max_edge": 256}), 256)
+        text, png, _ = self.check_image(self.snap({"ids": self.regions["flow"], "max_edge": 256}), 256)
         self.assertIn("renderer: server", text)
         self.assertIn("상한", text)
         self.assertEqual(len(seen), 2)   # once at 256, once smaller
@@ -1358,10 +1358,10 @@ class Wp3(Base):
     def test_r1_tab_scene_differs(self):
         """r1: the tab drew another scene than the board (tag) -> server raster, which is described with the same elements."""
         self.fake_tab("badtag")
-        text = self.check_image(self.snap({"ids": self.regions["F1"]}))[0]
+        text = self.check_image(self.snap({"ids": self.regions["flow"]}))[0]
         self.assertIn("renderer: server", text)
         self.assertIn("탭이 그린 장면이 보드와 달랐다", text)
-        self.assertIn("담긴 요소 13개", text)
+        self.assertIn("담긴 요소 26개", text)
 
     def test_r1_region_in_page_crops_tab_and_raster(self):
         """r1 (Opus): a small region inside a page is pictured as the region (letters stay readable), by the tab and by the raster."""
@@ -1374,8 +1374,8 @@ class Wp3(Base):
         x0 = min(RS.element_box(e)[0] for e in f1)
         y0 = min(RS.element_box(e)[1] for e in f1)
         reg = {"x": x0 - 5, "y": y0 - 5, "w": 200, "h": 120}
-        for mode in ("server", "auto"):
-            if mode == "auto":
+        for mode in ("server", "tab"):   # WP-9: auto draws strokes-only targets on the server; "tab" still goes to the tab
+            if mode == "tab":
                 self.fake_tab()
             text, png, _ = self.check_image(self.snap({"region": reg, "render": mode}))
             self.assertIn("renderer: " + ("server" if mode == "server" else "tab"), text)
@@ -2652,6 +2652,269 @@ class InstructionsWp8(unittest.TestCase):
             self.assertNotIn(-1, order, line[0])
             self.assertEqual(order[1:], sorted(order[1:]), line[0])
         self.assertIsNone(HANGUL.search(en))
+
+
+def _load_test(name, mod_name):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(mod_name, HERE / "tests" / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class Wp9(unittest.TestCase):
+    """09 plan WP-9 after r1 (decisions R1-R5): render:"auto" draws a target that is only pen strokes thin on the server, whatever the pen
+    width; anything else is drawn as before. In-process with FakeBoardConn (its 'tab' answers with the server raster)."""
+    LINE_KO = '손글씨만 있어서 획을 가늘게 그렸다 — 사람 화면의 굵기는 render:"tab", 색은 mono:false(둘 다 열린 탭이 있어야 한다)'
+    LINE_EN = 'Handwriting only, so the strokes are drawn thin — for the width people see, render:"tab"; for colours, mono:false (both need an open tab)'
+
+    def setUp(self):
+        self.mod = _load("tb_mcp", "cera_tb_mcp_wp9")
+        self.mod.SNAP_TAB_WAIT = 2.0
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.fix = json.loads((HERE / "tests" / "fixtures" / "rough07.json").read_text(encoding="utf-8"))
+        self.tr = _load_test("test_raster", "cera_test_raster_wp9")
+
+    def tools(self, conn):
+        from types import SimpleNamespace
+        return self.mod.Tools(SimpleNamespace(ctx=SimpleNamespace(HOME=Path(self.tmp.name)), conn=lambda site: (conn, None),
+                                              board_id=lambda c, s, b: "b1"))
+
+    def pen(self, region, sw, **kw):
+        E = {e["id"]: e for e in self.fix["elements"]}
+        return [dict(E[i], strokeWidth=sw, simulatePressure=True, **kw) for i in self.fix["regions"][region]]
+
+    def snap(self, els, args=None, presence=True, target=None):
+        conn = FakeBoardConn(self.mod, els, tab=lambda a, e: _tab_data(a, e), presence=presence)
+        text, img = self.tools(conn).board_snapshot({**({"ids": [e["id"] for e in els]} if target is None else target), **(args or {})})
+        jobs = [c[3]["args"] for c in conn.calls if c[0] == "POST" and c[1].endswith("/jobs")]
+        return text, img, jobs
+
+    @staticmethod
+    def body(text):
+        return [x for x in text.splitlines() if not x.startswith(("파일:", "File:"))]
+
+    def head_want(self, els):
+        ch = RS.char_height(els)
+        return min(4.0, max(0.25, 56 / ch)) if ch else None
+
+    def handwriting(self):
+        press = [dict(e, simulatePressure=False, pressures=[1.0] * len(e["points"])) for e in self.pen("F4", 3)]   # a pressure pen
+        return {**{f"{r}@1.5": self.pen(r, 1.5) for r in ("F1", "F2", "F3", "F4")}, **{f"{r}@4": self.pen(r, 4) for r in ("F1t", "F2t", "F3t", "F4t")},
+                "F2t@8": self.pen("F2t", 8), "F4@3 pressure 1.0": press, "hangul@1.5": self.tr.hangul(1.5), "hangul@4": self.tr.hangul(4),
+                "one stroke": self.pen("F2", 4)[:1], "two strokes": self.pen("F2", 4)[:2]}
+
+    def test_criterion1_handwriting_only_is_drawn_thin(self):
+        """1': only pen strokes (any width, pressure pen, Hangul) -> server thin picture with the one line, no tab job, stroke <= 0.35 x letter,
+        letters about 56 px (+-25%) unless the size floor holds them."""
+        for name, els in self.handwriting().items():
+            for presence in (True, False):
+                text, img, jobs = self.snap(els, presence=presence)
+                self.assertIn("renderer: server", text, name)
+                self.assertEqual(jobs, [], name)
+                self.assertEqual([x for x in text.splitlines() if "render:" in x], [self.LINE_KO], name)
+                lh = RS.pen_letter_height(els)
+                if lh is None:
+                    continue
+                out = self.out(text, img)
+                ratio = self.tr.stroke_px(out["rows"]) / (lh * out["scale"])
+                self.assertLessEqual(ratio, 0.35, (name, ratio))
+                if name.startswith("hangul"):   # letters measured on the picture (review r2: lh x scale is 56 by construction)
+                    for k in range(4):
+                        px = self.tr.ink_height(out, (60 * k, 0, 60 * k + 40, 40), out["rows"])
+                        hw = self.head_want(els)   # never below HEAD's scale (review r3, T1): HEAD drew 1.5-pen Hangul larger
+                        self.assertTrue(42 <= px <= max(70, 40 * hw * 1.1), (name, k, px))
+
+    def out(self, text, img):
+        """The picture and its mapping, as ink_height wants them."""
+        m = re.search(r"\(([-\d.]+) \+ px/([\d.]+), ([-\d.]+) \+ py/", text)
+        return {"png": img.png, "rows": self.tr.decode(img.png)[2], "x0": float(m.group(1)), "scale": float(m.group(2)), "y0": float(m.group(3))}
+
+    def test_review_r2_s1_letters_inside_hand_drawn_shapes(self):
+        """S1: a hand-drawn graph (circles around letters 30 tall, edges) and hand-drawn boxes around a 24-tall Hangul label, pen 1.5 to 4:
+        the letters on the picture are 42-70 px (ink, measured on the PNG) and stroke / letter <= 0.35. They were 28-34 px (scale from the
+        circles' height)."""
+        for sw in (1.5, 3, 4):   # three boxes side by side are 690 wide: at 56 px letters the picture needs max_edge 1568 (1024 holds it to 39 px)
+            for name, (els, letters), args in (("graph", self.tr.graph(sw), None), ("2 boxes", self.tr.boxes(sw, n=2), None),
+                                               ("3 boxes", self.tr.boxes(sw), {"max_edge": 1568})):
+                text, img, jobs = self.snap(els, args)
+                self.assertEqual(jobs, [], name)
+                self.assertIn(self.LINE_KO, text)
+                out = self.out(text, img)
+                pxs = sorted(self.tr.ink_height(out, b, out["rows"]) for b in letters)
+                self.assertTrue(42 <= pxs[len(pxs) // 2] <= 70 and 30 <= pxs[0] and pxs[-1] <= 80, (name, sw, pxs))
+                lh_px = pxs[len(pxs) // 2]
+                self.assertLessEqual(self.tr.stroke_px(out["rows"]) / lh_px, 0.35, (name, sw))
+
+    def test_review_r2_s3_a_page_frame_is_not_content(self):
+        """S3: a page frame (is_page) is the ground, not content — page:n and the whole board of a board with pages are drawn thin when
+        their content is only pen strokes, cut to the page as before. A frame that is not a page, or text on the page, still mixes."""
+        strokes = self.pen("F2t", 4)
+        b = RS.bounds(strokes)
+        page = {"id": "pg1", "type": "frame", "x": b[0] - 40, "y": b[1] - 40, "width": b[2] - b[0] + 80, "height": b[3] - b[1] + 80, "angle": 0,
+                "name": "1", "customData": {"tbPage": 1}, "version": 1, "versionNonce": 1, "isDeleted": False}
+        on_page = [dict(e, frameId="pg1") for e in strokes]
+        for target in ({"page": 1}, {}):
+            text, img, jobs = self.snap([page] + on_page, target=target)
+            self.assertIn("renderer: server", text, target)
+            self.assertEqual(jobs, [], target)
+            self.assertIn(self.LINE_KO, text, target)
+            if target:   # cut to the page as the server raster does
+                out = self.out(text, img)
+                self.assertAlmostEqual(out["x0"], page["x"], places=0)
+                self.assertAlmostEqual(RS.png_size(img.png)[0] / out["scale"], page["width"], delta=2)
+        plain = dict(page, id="fr", customData=None, name="그림")
+        txt = {"id": "tx", "type": "text", "x": b[0], "y": b[1] - 30, "width": 60, "height": 25, "text": "f(x)", "originalText": "f(x)",
+               "fontSize": 20, "angle": 0, "frameId": "pg1", "version": 1, "versionNonce": 1, "isDeleted": False}
+        for els, target in (([plain] + strokes, {}), ([page] + on_page + [txt], {"page": 1}), ([page], {"page": 1})):   # an empty page: as before
+            text, _, jobs = self.snap(els, target=target)
+            self.assertIn("renderer: tab", text, target)
+            self.assertEqual(len(jobs), 1)
+            self.assertNotIn(self.LINE_KO, text)
+
+    def test_review_r2_no_letter_height(self):
+        """Without a letter height (one flat line, a dot) the strokes are drawn as thin as the default pen, with the one line (it was
+        PEN_THIN x the line's length: a 300-long line kept its full width)."""
+        line = [{"id": "fl", "type": "freedraw", "x": 0, "y": 0, "points": [[0, 0], [150, 1], [300, 0]], "strokeWidth": 8, "angle": 0,
+                 "version": 1, "versionNonce": 1, "isDeleted": False}]
+        self.assertIsNone(RS.pen_letter_height(line))
+        text, img, jobs = self.snap(line)
+        self.assertEqual(jobs, [])
+        self.assertIn(self.LINE_KO, text)
+        s = self.out(text, img)["scale"]
+        self.assertTrue(3.5 <= self.tr.stroke_px(self.tr.decode(img.png)[2]) / s <= 5.5, s)   # the default pen: about 4.5 board units wide
+        dot = [dict(line[0], points=[[0, 0], [0.5, 0.5]])]
+        text, img, _ = self.snap(dot)   # a dot still shows
+        self.assertIn(self.LINE_KO, text)
+        self.assertTrue(any(v < 128 for r in self.tr.decode(img.png)[2] for v in r))
+
+    def test_review_r3_letters_never_smaller_than_head(self):
+        """T1 / T2 (review r3): where the letter height guess is wrong (more edges than letters in a graph, a tall brace beside the
+        letters) the letters on the picture are not smaller than on HEAD's default picture (ink px measured on both PNGs; the scale is at
+        least HEAD's), and the pen cap follows the smaller of the two guesses: stroke / letter <= 0.35. It was 11 px against HEAD's 22."""
+        cases = {"K4 digits": self.tr.k4, "K4 A": lambda sw: self.tr.k4(sw, "A"), "brace system": self.tr.brace_system}
+        for name, make in cases.items():
+            for sw in (1.5, 4):
+                els, boxes = make(sw)
+                text, img, jobs = self.snap(els)
+                self.assertEqual(jobs, [], name)
+                out = self.out(text, img)
+                head = RS.render(els, max_edge=self.mod.SNAP_EDGE, scale=self.tr.head_scale(els), pad=16)
+                self.assertGreaterEqual(out["scale"], head["scale"] * 0.999, (name, sw))   # the text shows 4 digits
+                hrows = self.tr.decode(head["png"])[2]
+                new_px = sorted(self.tr.ink_height(out, b, out["rows"]) for b in boxes)
+                head_px = sorted(self.tr.ink_height(head, b, hrows) for b in boxes)
+                pen_px = self.tr.stroke_px(hrows)   # HEAD's ink is the letter plus its (wider) pen
+                self.assertGreaterEqual(new_px[len(new_px) // 2], head_px[len(head_px) // 2] - pen_px, (name, sw, new_px, head_px))
+                self.assertLessEqual(self.tr.stroke_px(out["rows"]) / new_px[len(new_px) // 2], 0.35, (name, sw))
+        for name, els in {**{f"{r}@1.5": self.pen(r, 1.5) for r in ("F1", "F2", "F3", "F4")},
+                          **{f"{r}@4": self.pen(r, 4) for r in ("F1t", "F2t", "F3t", "F4t")}, "hangul": self.tr.hangul(4)}.items():
+            text, img, _ = self.snap(els)
+            self.assertGreaterEqual(self.out(text, img)["scale"], self.head_want(els) * 0.999, name)
+
+    def test_review_r4_without_a_usual_letter_height_the_usual_fit_is_kept(self):
+        """Confirm round (r4): joined writing with one stroke per word leaves the usual scale without a letter height (fewer than three
+        small strokes), and the usual picture then filled max_edge. The thin picture keeps that fit - the letters were 13 px against 43 -
+        and the pen cap falls back to the strokes' own height: stroke / letter <= 0.35 for a wide pen too."""
+        def word(i, x, y, n, sw, h=30):
+            return self.tr._fd("w%d" % i, [[x + k * 0.32 * h, y + (0.3 * h if k % 2 else h) - (0.3 * h if k % 5 == 2 else 0)] for k in range(n)], sw)
+        for sw in (1.5, 4):
+            for lines in (2, 3):
+                els = [word(10 * r + c, x, 50 * r, n, sw) for r in range(lines) for c, (x, n) in enumerate(((0, 22), (240, 20), (460, 24)))]
+                self.assertIsNone(self.head_want(els))
+                text, img, jobs = self.snap(els)
+                self.assertEqual(jobs, [], (sw, lines))
+                out = self.out(text, img)
+                head = RS.render(els, max_edge=self.mod.SNAP_EDGE, scale=None, pad=16)
+                self.assertGreaterEqual(out["scale"], head["scale"] * 0.98, (sw, lines))   # thinner strokes: a slightly smaller drawing box
+                self.assertLessEqual(self.tr.stroke_px(out["rows"]) / (30 * out["scale"]), 0.35, (sw, lines))
+
+    def test_review_r2_s2_the_line_names_mono_for_colour(self):
+        """S2: the tab draws in one ink by default too — the line sends colour to mono:false, the width to render:"tab"."""
+        text, _, _ = self.snap(self.pen("F2t", 4))
+        self.assertIn('굵기는 render:"tab"', text)
+        self.assertIn("색은 mono:false", text)
+        self.assertNotIn('색은 render:"tab"', text)
+
+    def test_criterion1_scale_is_the_letter_height(self):
+        """R3: the scale is 56 / letter height from the points (not from the pen-widened boxes), never below the old scale (r3, T1)."""
+        els = self.pen("F2t", 8)
+        text, _, _ = self.snap(els)
+        s = float(re.search(r"py/([\d.]+)\)", text).group(1))
+        self.assertGreater(56 / RS.pen_letter_height(els), self.head_want(els))
+        self.assertAlmostEqual(s, 56 / RS.pen_letter_height(els), places=3)
+        dashes = [{"id": "d%d%d" % (c, k), "type": "freedraw", "x": 50 * c, "y": 20 * k, "points": [[0, 0], [1, 20]], "strokeWidth": 1.5, "angle": 0,
+                   "version": 1, "versionNonce": 1, "isDeleted": False} for c in range(3) for k in range(5)]   # columns of short dashes
+        text, _, _ = self.snap(dashes)   # the old scale (from each dash) is larger: it is kept (r3, T1; it was half of it)
+        s = float(re.search(r"py/([\d.]+)\)", text).group(1))
+        self.assertGreater(self.head_want(dashes), 56 / RS.pen_letter_height(dashes))
+        self.assertAlmostEqual(s, self.head_want(dashes), places=3)
+
+    def test_criterion1_line_in_english(self):
+        old = os.environ.get("CERA_LANG")
+        os.environ["CERA_LANG"] = "en"
+        try:
+            text, _, _ = self.snap(self.pen("F2t", 4))
+        finally:
+            os.environ["CERA_LANG"] = old if old is not None else "ko"
+        self.assertEqual([x for x in text.splitlines() if "render:" in x], [self.LINE_EN])
+
+    def test_criterion2_everything_else_as_before(self):
+        """2': a non-stroke element among the targets, mono:false, render:"tab" / "server" -> the old path: the same tab job (or the same
+        server raster call) and no extra line."""
+        box = {"id": "bx", "type": "rectangle", "x": -400, "y": 1300, "width": 300, "height": 250, "angle": 0, "strokeWidth": 2, "version": 1,
+               "versionNonce": 1, "isDeleted": False}
+        txt = {"id": "tx", "type": "text", "x": 0, "y": -60, "width": 60, "height": 25, "text": "f(x)", "originalText": "f(x)", "fontSize": 20,
+               "angle": 0, "version": 1, "versionNonce": 1, "isDeleted": False}
+        arrow = {"id": "ar", "type": "arrow", "x": -400, "y": 1290, "width": 100, "height": 0, "angle": 0, "strokeWidth": 2, "strokeStyle": "dashed",
+                 "points": [[0, 0], [100, 0]], "version": 1, "versionNonce": 1, "isDeleted": False}
+        line = dict(arrow, id="ln", type="line", strokeStyle="dotted")
+        img = {"id": "im", "type": "image", "x": 0, "y": -90, "width": 60, "height": 25, "fileId": "f1", "angle": 0, "version": 1,
+               "versionNonce": 1, "isDeleted": False}
+        flow = [e for e in self.fix["elements"] if e["id"] in self.fix["regions"]["flow"]]
+        thick = self.pen("F2t", 4)
+        cases = [(thick + [box], None), (thick + [txt], None), (thick + [arrow], None), (thick + [line], None), (thick + [img], None),
+                 (flow, None), ([box], None), (thick, {"mono": False}), (self.tr.hangul(1.5), {"mono": False}), (thick, {"render": "tab"})]
+        for els, args in cases:
+            text, img_, jobs = self.snap(els, args)
+            self.assertIn("renderer: tab", text, (els[-1]["id"], args))
+            self.assertEqual(len(jobs), 1)
+            job = {"max_edge": self.mod.SNAP_EDGE, "mono": (args or {}).get("mono", True), "pad": 16, "ids": [e["id"] for e in els]}
+            if self.head_want(els):
+                job["scale"] = self.head_want(els)
+            self.assertEqual(jobs[0], job)
+            self.assertEqual(img_.png, base64.b64decode(_tab_data(job, els)["png"]))
+            self.assertFalse([x for x in text.splitlines() if "render:" in x], text)
+        for els in (thick, thick + [box], self.tr.hangul(1.5)):
+            text, img_, jobs = self.snap(els, {"render": "server"})
+            self.assertIn("renderer: server", text)
+            self.assertEqual(jobs, [])
+            self.assertEqual(img_.png, RS.render(els, max_edge=self.mod.SNAP_EDGE, scale=self.head_want(els), pad=16)["png"])
+            self.assertFalse([x for x in text.splitlines() if "render:" in x], text)
+        for els, args in ((thick + [txt], None), (thick, {"mono": False})):   # no tab open: the old server raster
+            text, img_, _ = self.snap(els, args, presence=False)
+            self.assertEqual(img_.png, RS.render(els, max_edge=self.mod.SNAP_EDGE, scale=self.head_want(els), pad=16,
+                                                 mono=(args or {}).get("mono", True))["png"])
+            self.assertFalse([x for x in text.splitlines() if "render:\"tab\"(" in x or "render:\"tab\" (" in x], text)
+
+    def test_criterion3_forced_tab_draws_the_real_width(self):
+        text, _, jobs = self.snap(self.pen("F2t", 4), {"render": "tab"})
+        self.assertIn("renderer: tab", text)
+        self.assertEqual(len(jobs), 1)
+
+    def test_criterion6_docs(self):
+        ref = (HERE / "skills" / "cera" / "references" / "rough-to-concrete.md").read_text(encoding="utf-8")
+        self.assertNotIn("No second snapshot is needed", ref)
+        self.assertIn('`"render": "server"`', ref)   # the way out when strokes mixed with text still run together
+        self.assertIn('`"mono": false`', ref)   # colours (review r2: the tab is one ink by default too)
+        skill = (HERE / "skills" / "cera" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertNotIn("thick pens included", skill)
+        backlog = (HERE / "docs" / "backlog.md").read_text(encoding="utf-8")
+        done, nxt = backlog.split("## Next (planned)")[0], backlog.split("## Next (planned)")[1].split("## Known limits")[0]
+        self.assertIn("Snapshots of handwriting", done)
+        self.assertNotIn("0.47", backlog)
+        self.assertNotIn("thick", nxt)
 
 
 if __name__ == "__main__":

@@ -17,7 +17,7 @@ You never change the originals. The server applies the card buttons in one step 
 ```json
 board_request_update {"rid": "3fa9c01b7e", "status": "working"}
 ```
-Everyone's chip turns to "<agent> working…". While you hold it, your session reports it is alive every 10 s; if your session stops, the chip turns "Interrupted" after 60 s and anyone can retry. A request another session is working on can't be taken (and `board_add` refuses to place a proposal for it — nothing is added). Wait until it finishes or shows Interrupted.
+Everyone's chip turns to "<agent> working…". While you hold it, your session reports it is alive every 10 s; if your session stops, the chip turns "Interrupted" after 60 s and anyone can retry. A request another session is working on can't be taken (and `board_add` refuses to place a proposal for it — nothing is added). Wait until it finishes or shows Interrupted. You may hold several requests as working at once: one beat per board keeps them all alive.
 
 ## 3. Look
 ```json
@@ -25,8 +25,8 @@ board_snapshot {"request": "3fa9c01b7e"}
 ```
 - Returns an image plus text: which renderer drew it (a person's tab = exactly what people see; otherwise the server raster, where text is a grey bar and its words are in the text), the **pixel → board coordinate formula**, every text element with its position, and the PNG path.
 - No image in the result → open the PNG path with your image tool (Claude Code: Read; Codex: view_image). Still nothing → `board_read` gives shapes, text and positions; say "could not see the picture" in the proposal note.
-- One snapshot is usually enough (≈ 0.1–1.4k tokens; letters are scaled to about 56 px). `max_edge` only caps the size, it does not enlarge; `selection:true`, `ids`, `region` or `page` for other targets.
-- Strokes run together (a thick pen)? Take it once more with `"render": "server"`: the server draws thin centre lines, which reads better than a larger picture.
+- One snapshot is usually enough (≈ 0.1–1.4k tokens; letters are scaled to about 56 px). `max_edge` (256–1568, default 1024) only caps the size, it does not enlarge: a long line or a large target comes out smaller — to see it larger, take it in parts with `region`. `selection:true`, `ids`, `region` or `page` for other targets.
+- Handwriting alone (only pen strokes, also on a page) comes back drawn thin by the server, and the result says so in one line; for the width people see use `"render": "tab"`, for colours `"mono": false` (both need an open tab) — they show what people see, they do not read better. Mixed with text or shapes, a tab draws the real pen width: if letters run together, take just those strokes again (`ids`) or use `"render": "server"`.
 - Frames (pages) among the targets are left out of the originals: the proposal never replaces a page.
 
 ## 4. Read
@@ -46,7 +46,7 @@ First decide **what it is** from the one snapshot: text, math, diagram, or mixed
 - **Diagram / graph** → nodes (shape, label, centre in board coordinates from the formula) and edges (direction, label). Undirected lines → `head:"none"`.
 - **Mixed** → place each part with its own item in the same `board_add`.
 
-**Mark what could be read two ways — one character or token at a time.** Real handwriting errors are almost always a single ambiguous glyph: upper / lower case, L · l · c · z, f · b, comma · 1, subscript or not. For each, put the reading you chose in `text` and the other candidates in `alts`. At most 3 per request; leave `uncertain` out when you are sure. People see them under the card's **?** and can fix them before pressing Replace.
+**Mark what could be read two ways — one character or token at a time.** Real handwriting errors are almost always a single ambiguous glyph: upper / lower case, L · l · c · z, f · b, comma · 1, subscript or not. For each, put the reading you chose in `text` and the other candidates in `alts`. Mark the smallest piece you are unsure of (in Hangul a syllable; a word when it cannot be split). A word you cannot make out: write what you see and mark it; if you cannot read most of it, end with `failed`. At most 3 per request; leave `uncertain` out when you are sure. People see them under the card's **?** and can fix them before pressing Replace.
 
 ```json
 "uncertain": [{"text": "x_1", "alts": ["x1", "x_l"]}, {"text": "b", "alts": ["f"]}]
