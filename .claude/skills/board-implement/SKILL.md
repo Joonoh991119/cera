@@ -12,7 +12,7 @@ description: Cera 코드(web/src · server · bin)에 기능을 구현하는 방
 | `web/src/Board.jsx` | 보드 화면 전부(도구 막대 TOOLS · 글꼴 FONTS · SIZES · 색 · 폰 글 입력 시트 · 수식 창 MathDialog · 메뉴 · PNG 저장 `savePng`). 큰 파일 — 새 기능은 `web/src/features/` 로 |
 | `web/src/transport.js` | WebSocket ↔ HTTP 롱폴링, 보냄 → ack → saved |
 | `web/src/math.js` | MathJax(TeX → SVG), 쓸 때만 dynamic import |
-| `web/src/textstyle.js` · `mathgate.js` | 순수 로직(시험 있음) |
+| `web/src/features/fonts/restyle.js` · `web/src/mathgate.js` | 순수 로직(시험 있음) |
 | `web/src/kfonts*.css` | 한글 글꼴을 Excalidraw 글꼴 칸에 unicode-range 로 붙임. `scripts/fetch-kfonts.py` 가 생성 |
 | `server/server.py` | 표준 라이브러리 서버. 요소 병합 `wins()`, 파일(이미지 data URL ≤10 MB, png/jpeg/gif/webp/svg), 한 번 2000 요소 |
 | `bin/cera` | CLI(start/list/links/stop/export/delete), dist 내려받기 |

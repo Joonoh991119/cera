@@ -33,10 +33,10 @@ The board screen is separate: the board picks Korean or English from your browse
 
 ## Features
 
-- **Excalidraw-based board** with a large toolbar: select, pen, eraser, text, math, shapes, laser pointer, pan.
+- **One large toolbar** for pen, phone and mouse: select, pen, eraser, text, math, shapes, laser pointer, pan. The drawing engine underneath is the Excalidraw editor.
 - **11 Korean fonts**: 고딕 (gothic), 고딕 굵게 (gothic bold), 손글씨 (handwriting), 또박 (neat print), 펜글씨 (pen script), 동글 (rounded), 분필 (chalk), 굵은 제목 (bold heading), 제목 (heading), 명조 (serif), 코드 (code). Preview them in the font panel and set line spacing and alignment. A font is downloaded only when you first use it.
 - **Math**: LaTeX rendered with MathJax, with a symbol palette and recent formulas. When you edit a formula it keeps its size, color and attached arrows.
-- **Flowcharts**: shapes and elbow arrows, a "+" handle beside a shape to add the next box, alignment tools, and mermaid text converted to a flowchart.
+- **Flowcharts**: tap the "+" handle beside a shape to add the next box with its arrow, so a flow can be drawn with one finger; alignment tools; mermaid text converted to a flowchart and restyled to match the shape tools.
 - **Pen assists**: hold at the end of a stroke to get a straight line, smoothing (off / light / strong), pen-only drawing (fingers pan the canvas), highlighter.
 - **Pages**: flip through pages, add a blank page, grid background. Export the current page as PNG or all pages as one PDF.
 - **Follow mode**: tap a person's chip to follow their view, or use 모두 나에게 (everyone to me). Viewers on a view-only link follow the board's creator automatically.
@@ -318,7 +318,7 @@ scripts/release-dist.sh && gh release create v<version> web/cera-dist.tar.gz   #
 - **The manifest source of truth is `.claude-plugin/plugin.json`.** After changing the version, description or MCP config, run `python3 packaging/gen.py` to regenerate the root `plugin.json` and `mcp.json`, `.antigravity-plugin/plugin.json`, `mcp_config.json` and the version in `marketplace.json`, and commit them together. Don't add a root `.mcp.json` (Claude Code would load it as a project MCP server while you work on this repo) or `.agents/plugins/marketplace.json` (Codex would read it first and the marketplace name would change).
 - **After changing dependencies**, regenerate `THIRD_PARTY_NOTICES.md` with `python3 packaging/notices.py`. `gen.py --check` verifies it against `web/node_modules`, and also checks that versions and licenses in `web/package.json` and `web/package-lock.json` match the source.
 - **Plugin hook:** `hooks/hooks.json` (read by Claude Code and by Codex from the plugin root) runs `cera pending --hook` on every prompt; it must stay fast (files only, no network) and print nothing when no request waits.
-- The HTTP API of `server/server.py` (boards, element merge, WebSocket, long polling, files, patch, import) is documented in the server's header and code comments. Merging follows Excalidraw's rule: the higher `version` wins, and on a tie the lower `versionNonce` wins.
+- The HTTP API of `server/server.py` (boards, element merge, WebSocket, long polling, files, patch, import) is documented in the server's header and code comments. Merge rule: per element the higher `version` wins, and on a tie the lower `versionNonce` wins — the same rule the editor in each browser applies, so the server and every tab arrive at the same board.
 
 Cera started as the team whiteboard for a research-competition wiki and was extracted and generalized here.
 
@@ -326,4 +326,4 @@ Cera started as the team whiteboard for a research-competition wiki and was extr
 
 MIT — see [LICENSE](../LICENSE). Every manifest (`.claude-plugin/plugin.json`, `plugin.json`, `.antigravity-plugin/plugin.json`, `web/package.json`) declares `"license": "MIT"`, and source files carry `SPDX-License-Identifier: MIT`.
 
-Third-party components: the web bundle includes Excalidraw (MIT) and the fonts it ships (SIL OFL 1.1, MIT), React (MIT), MathJax (Apache-2.0), other npm packages under MIT, ISC, BSD-3-Clause, Apache-2.0 and similar licenses, and Korean font subsets (SIL OFL 1.1). `server/fracindex.py` is ported from rocicorp/fractional-indexing (CC0-1.0). The full list with license texts is in [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md), generated from `web/package-lock.json` by `python3 packaging/notices.py`.
+Third-party components: the web bundle includes Excalidraw (MIT) and the fonts it ships (SIL OFL 1.1, MIT), React (MIT), MathJax (Apache-2.0), other npm packages under MIT, ISC, BSD-3-Clause, Apache-2.0 and similar licenses, and Korean font subsets (SIL OFL 1.1). The full list with license texts is in [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md), generated from `web/package-lock.json` by `python3 packaging/notices.py`.

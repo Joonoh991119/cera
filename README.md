@@ -55,6 +55,15 @@ You get an invite link (draw together) and, if you want, a view-only link. The b
 
 Works on phones and tablets too. Korean and English (switch from the menu).
 
+## What Cera adds
+
+The drawing canvas is the [Excalidraw](https://github.com/excalidraw/excalidraw) editor. Cera is what is built around it:
+
+- **A link, not an account.** One command starts a small Python server (standard library only) and gives you an invite link. Invite keys can be changed at any time, and the board closes itself.
+- **Agents that edit with care.** Agents read the board as text in which every element carries a version, and a change to an element's text or colour, or a delete, is refused if a person changed that element after the read. What a person wrote is not overwritten silently.
+- **Rough → concrete, on the board.** A person points at a sketch and asks; the agent sees it as a picture (handwriting is drawn with thin strokes so it stays legible) and puts a proposal beside the original. People choose *Replace*, *Keep both* or *Discard*.
+- **Made for pens, phones and Korean.** Hold to straighten a stroke, smoothing, pause to snap a shape, pages, follow mode, a phone text bar and 11 Korean fonts.
+
 ## Good to know
 
 - Needs Python 3.9+, and [`cloudflared`](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) for links that work outside your computer (`brew install cloudflared`).
