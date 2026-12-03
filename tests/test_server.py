@@ -1274,12 +1274,17 @@ class ProposalsR6(Proposals):
         self.assertEqual(self.upd("working", withdraw="pm")[0], 200)
 
     def test_r7_a_formula_a_person_rewrote_or_turned_counts_as_touched(self):
-        """Review r3: a formula image has no `text` - its LaTeX is customData.latex. A person who fixed the formula in the math dialog (or turned
-        it) changed the result, and withdrawing must not delete that."""
-        for name, change in (("rewrote", {"customData": {"latex": "x^{2}", "cera": {"render": "done"}}}), ("turned", {"angle": 0.5})):
-            mid, pid = f"m-{name}", f"p-{name}"
+        """Review r3: a formula image has no `text` - its LaTeX is customData.latex. A person who fixed the formula in the math dialog (its LaTeX,
+        colour or size) or turned it changed the result, and withdrawing must not delete that."""
+        cd0 = {"latex": "x", "size": 28, "color": "#1e1e1e", "cera": {"render": "pending"}}
+        for name, change in (("rewrote", {"customData": dict(cd0, latex="x^{2}", cera={"render": "done"})}), ("turned", {"angle": 0.5}),
+                             ("recoloured", {"customData": dict(cd0, color="#e03131", cera={"render": "done"})}),      # review r4: the dialog's colour
+                             ("resized", {"customData": dict(cd0, size=40, cera={"render": "done"})}),                  # ... and its size slider
+                             ("flipped", {"scale": [-1, 1]}), ("turned a little", {"angle": 0.03}),
+                             ("a size no float holds", {"customData": dict(cd0, size=10 ** 400, cera={"render": "done"})})):   # answered, not dropped
+            mid, pid = "m-" + name.replace(" ", "-"), "p-" + name.replace(" ", "-")
             m0 = {"id": mid, "type": "image", "x": 300, "y": 300, "width": 100, "height": 40, "fileId": "a" * 40, "version": 1, "versionNonce": 1,
-                  "angle": 0, "customData": {"latex": "x", "cera": {"render": "pending"}}}
+                  "angle": 0, "customData": dict(cd0)}
             self.post([m0])
             b = self.store.get(self.bid)
             with b.lock:

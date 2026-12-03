@@ -569,18 +569,22 @@ def proposal_of(e: Element) -> Optional[dict]:
 
 def result_fp(e: Element, typeset: Optional[set] = None) -> str:
     """What a person can change on a proposal's result element, as one string (server.py result_fp is the same): where it is and its text (a formula: its
-    LaTeX and its turn); for an arrow, what it joins. A formula being typeset changes none of these (only its file, size and render state)."""
-    def r(v):
-        return round(float(v), 1) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
+    LaTeX, size, colour, flip and turn); for an arrow, what it joins. A formula being typeset changes none of these (only its file, size and render state)."""
+    def r(v, nd=1):
+        try:   # an integer too large for a float (a person can post one) is no number here
+            return round(float(v), nd) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
+        except OverflowError:
+            return None
     if e.get("type") == "arrow":
         ends = [(e.get(k) or {}).get("elementId") if isinstance(e.get(k), dict) else None for k in ("startBinding", "endBinding")]
         if any(isinstance(i, str) and i in (typeset or ()) for i in ends):   # the typeset moves arrows bound to a formula: only what it joins
             return json.dumps(["a"] + ends, ensure_ascii=False)
         return json.dumps(["v", e.get("version")], ensure_ascii=False)
-    if is_typeset(e):   # a formula: the tab's typeset changes size, file and version later - where it is, its LaTeX and its turn only
-        cd = e.get("customData") if isinstance(e.get("customData"), dict) else {}
-        return json.dumps([r(e.get("x")), r(e.get("y")), cd.get("latex") if isinstance(cd.get("latex"), str) else None, r(e.get("angle") or 0)],
-                          ensure_ascii=False)
+    if is_typeset(e):   # a formula: the tab's typeset changes width, height, file and version later - where it is, its turn and what the math
+        cd = e.get("customData") if isinstance(e.get("customData"), dict) else {}   # dialog sets (LaTeX, size, colour; the typeset keeps those)
+        sc = e.get("scale") if isinstance(e.get("scale"), list) and len(e.get("scale")) == 2 else [1, 1]   # a flip; absent means not flipped
+        return json.dumps([r(e.get("x")), r(e.get("y")), cd.get("latex") if isinstance(cd.get("latex"), str) else None, r(e.get("angle") or 0, 3),
+                           r(cd.get("size")), cd.get("color") if isinstance(cd.get("color"), str) else None, [r(sc[0]), r(sc[1])]], ensure_ascii=False)
     return json.dumps(["v", e.get("version")], ensure_ascii=False)   # anything else: any change (size too) is a person's
 
 

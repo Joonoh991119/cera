@@ -550,15 +550,16 @@ class PendingHook(Base):
             self.assertNotIn('note "; rm', ctx, "the person's quote mark must not close the quotation")
             self.assertLessEqual(len(json.loads(note)), 81)
 
-    # A bare `python -c pass` on an ordinary developer machine, per interpreter generation: 3.11+ starts in about 21 ms, 3.9 in about 31 ms.
-    # One shared reference would leave the faster interpreter without any allowance on a machine that is 1-1.6x slower (review r3).
-    BARE_REF_MS = {True: 21.0, False: 31.0}   # key: interpreter is 3.11 or newer
+    # A bare `python -c pass` on an ordinary developer machine: about 20 ms for 3.9 and 3.12 alike, once the interpreter itself is timed.
+    # /usr/bin/python3 on macOS is a launcher that adds about 10 ms of its own, so the bounds are judged on the interpreter behind it — a reference
+    # that includes the launcher hides a slow machine from whoever runs the tests with that interpreter directly (reviews r3 and r4).
+    BARE_REF_MS = 21.0
     SKIP_FACTOR = 2.0    # bare start this many times slower than that (throttled CI, efficiency cores — file I/O slows down even more than the CPU):
     #                      the bounds are skipped with the reason printed; between 1x and 2x they grow in proportion
 
-    def bare_ref(self, py):
-        out = subprocess.run([py, "-c", "import sys; print(int(sys.version_info >= (3, 11)))"], capture_output=True, timeout=60).stdout
-        return self.BARE_REF_MS[out.strip() == b"1"]
+    def real(self, py):
+        out = subprocess.run([py, "-c", "import sys; print(sys.executable)"], capture_output=True, timeout=60).stdout.decode("utf-8", "replace").strip()
+        return out if out and Path(out).is_file() else py
 
     def timing(self, py, reps=7):
         """Bare start (`py -c pass`) and hook run back to back, `reps` times -> (median bare ms, median hook ms, median of the pairwise
@@ -580,7 +581,7 @@ class PendingHook(Base):
     def test_hook_costs_at_most_15_ms_over_a_bare_start(self):
         """Criterion 2 (r1): with one waiting request, the hook adds <= 15 ms to the interpreter's own start (median of 7 paired differences) and
         takes <= 100 ms in all — with 1 site and with 100 sites. The extra time scales with CPU speed, so on a machine whose bare start is slower
-        than that interpreter's BARE_REF_MS both bounds grow in proportion (a slow CI runner or efficiency cores); beyond SKIP_FACTOR the bounds are skipped, with
+        than BARE_REF_MS both bounds grow in proportion (a slow CI runner or efficiency cores); beyond SKIP_FACTOR the bounds are skipped, with
         the reason printed. On an ordinary machine the bounds are exactly 15 ms and 100 ms."""
         self.ask("타이밍")
         sites = Path(self.env["CERA_HOME"]) / "sites"
@@ -593,8 +594,8 @@ class PendingHook(Base):
                     (d / "state.json").write_text(json.dumps({"id": d.name, "status": "running", "pid": os.getpid()}))
                     (d / "pending.json").write_text(json.dumps({"site": d.name, "requests": []}))
             self.assertEqual(len(list(sites.iterdir())), k)
-            for py in (sys.executable, str(PY39)):
-                ref = self.bare_ref(py)
+            for py in dict.fromkeys(self.real(p) for p in (sys.executable, str(PY39))):   # the same interpreter once, when the tests run on 3.9
+                ref = self.BARE_REF_MS
                 bare, hook, extra, out = self.timing(py)
                 if extra > 15.0 * max(1.0, bare / ref):   # one more try: a single busy moment should not decide it
                     bare, hook, extra, out = self.timing(py)
