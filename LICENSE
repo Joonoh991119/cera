@@ -35,9 +35,6 @@ web/package-lock.json; it also ships inside the web bundle). Main components:
   - Korean font subsets — Gaegu, Noto Sans KR, Nanum Pen Script, Black Han Sans, Nanum Gothic Coding, Jua,
     Nanum Myeongjo, Dokdo, Poor Story, Do Hyeon — SIL Open Font License 1.1 (see web/public/kfonts/LICENSE.txt)
 
-Code ported into this repository:
-  - server/fracindex.py — ported from rocicorp/fractional-indexing 3.2.0 (src/index.js),
-    https://github.com/rocicorp/fractional-indexing — CC0-1.0 (public domain dedication, no rights reserved).
-
-Ideas only (no code copied):
-  - excalidraw-mcp and mcp_excalidraw (MIT) — the shape of an MCP server that draws Excalidraw elements.
+Prior work (acknowledged, no code used):
+  - excalidraw-mcp and mcp_excalidraw showed agents drawing Excalidraw elements over MCP. Cera's tools are its own
+    design (versioned reads and edits, requests, proposals).

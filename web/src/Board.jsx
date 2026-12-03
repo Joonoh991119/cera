@@ -4,9 +4,9 @@ import {
   Excalidraw, MainMenu, CaptureUpdateAction, reconcileElements, restoreElements,
   convertToExcalidrawElements, viewportCoordsToSceneCoords, FONT_FAMILY,
 } from "@excalidraw/excalidraw";
-import { selectedTexts, selectedStyle, restyleText, selectedLayout } from "./textstyle.js";
 import { FONTS, preloadFont, loadTextFonts } from "./features/fonts/registry.js";   // font table and slot extension (loading adds to FONT_FAMILY)
 import FontPicker from "./features/fonts/FontPicker.jsx";
+import { textsIn, sharedStyle, restyleTexts } from "./features/fonts/restyle.js";
 import TextLayout from "./features/fonts/TextLayout.jsx";
 import ExportSheet from "./features/export/ExportSheetLoader.jsx";   // export dialog (also for view-only users); the dialog is fetched only when opened
 import { api } from "./api.js";
@@ -58,7 +58,7 @@ const MORE_COLORS = [
   "#312e81", "#4f46e5", "#a78bfa", "#831843", "#db2777", "#f472b6",
   "#78350f", "#a16207", "#57534e", "#374151", "#6b7280", "#9ca3af",
 ];
-const DARK_FILTER = "invert(93%) hue-rotate(180deg)";   // the filter Excalidraw applies to the canvas in dark mode, so color buttons show the color actually drawn
+const DARK_FILTER = "invert(93%) hue-rotate(180deg)";   // the editor draws the canvas through this filter in dark mode; color buttons use it too, so they show the color actually drawn
 const TOOLS = [
   { id: "selection", label: tr("선택·옮기기", "Select"), key: "V", icon: "M5 3l6 16 2.5-6.5L20 10z" },
   { id: "freedraw", label: tr("펜", "Pen"), key: "P", icon: "M4 20l4-1 11-11-3-3L5 16zM14 6l3 3" },
@@ -100,8 +100,12 @@ export function sameColor(a, b) {
   return Math.min(dh, 360 - dh) <= 18;
 }
 
-// Excalidraw derives cursor and laser colors from a hash of the person's id (hsl(hash % 37 x 10deg, 100%, 83%)); the color we pass in is ignored.
-// So we pass an id whose hashed hue is closest to the hue of that person's fixed color (the same person always gets the same id).
+// Cursor colors. The editor (0.18) colors a remote cursor and its selection outline from the collaborator `id` only:
+// hue = |32-bit string hash of the id| mod 37, in 10° steps (saturation 100%, lightness 83%). The `color` field of a collaborator is declared
+// in its type but never read (checked in dist/types Collaborator and the bundle); only the laser trail has its own color (pointer.laserColor),
+// which we leave unset so the trail keeps the cursor's color.
+// To show each person in their Cera color, we pass as `id` the candidate `<user>~<n>` whose hue lands closest to that color (stable per person).
+// excalHue must agree with the editor's rule; if an update changes it, cursors only get other colors — nothing else depends on it.
 function excalHue(id) {
   let h = 0;
   for (let i = 0; i < id.length; i++) h = (h << 5) - h + id.charCodeAt(i);
@@ -121,7 +125,7 @@ function idForColor(user, hex) {
   return best;
 }
 
-// same merge rule as the server (higher version wins; on a tie, lower versionNonce wins): returns true if mine wins
+// sync rule shared by the server and every tab's editor (higher version wins; on a tie, lower versionNonce wins): returns true if mine wins
 export function localWins(mine, server) {
   if (!server) return true;
   if (mine.version !== server.version) return mine.version > server.version;
@@ -297,15 +301,16 @@ export default function Board({ id, me }) {
     if (ms !== mathSel) setMathSel(ms);
     const ed = !!appState.editingTextElement;
     if (ed !== editing) setEditing(ed);
-    const texts = selectedTexts(elements, appState.selectedElementIds || {});
+    const texts = textsIn(elements, appState.selectedElementIds || {});
     const ts = texts.length > 0;
     if (ts) {
-      const current = selectedStyle(texts, FONTS);
+      const current = sharedStyle(texts, FONTS);
       setFont(current.font); setFontSize(current.fontSize);
     }
     if (ts !== textSel) setTextSel(ts);
     const none = !ts && !appState.editingTextElement;   // no text selected: the alignment shows the value for the next new text
-    const lay = none ? { lineHeight: null, textAlign: appState.currentItemTextAlign, none } : selectedLayout(ts ? texts : [appState.editingTextElement]);
+    const shown = none ? null : sharedStyle(ts ? texts : [appState.editingTextElement], FONTS);
+    const lay = none ? { lineHeight: null, textAlign: appState.currentItemTextAlign, none } : { lineHeight: shown.lineHeight, textAlign: shown.textAlign };
     setLayout((p) => (p.lineHeight === lay.lineHeight && p.textAlign === lay.textAlign && p.none === lay.none ? p : lay));
     for (const e of elements) {
       if ((sent.current.get(e.id) ?? -1) !== e.version) {
@@ -361,13 +366,13 @@ export default function Board({ id, me }) {
     if (sheet || !apply) return;   // color of the text-entry sheet: used when the text is inserted
     applyToSelection({ strokeColor: c }, (e) => e.type !== "image");
   };
-  // Re-measure the selected text with the new font and size (changing only the font leaves the box sized for the old font)
+  // Re-measure the selected text with the new style (changing only the font leaves the box sized for the old font); a label that gets taller grows its box
   const restyleSelectedText = (patch) => {
     if (!excal || sheet) return false;
     const st = excal.getAppState();
     const sel = { ...(st.selectedElementIds || {}) };
     if (st.editingTextElement) sel[st.editingTextElement.id] = true;   // text being edited is changed right away too
-    const els = restyleText(excal.getSceneElementsIncludingDeleted(), sel, patch, restoreElements);
+    const els = restyleTexts(excal.getSceneElementsIncludingDeleted(), sel, patch, { convert: convertToExcalidrawElements, restore: restoreElements });
     if (!els) return false;
     excal.updateScene({ elements: els, captureUpdate: CaptureUpdateAction.IMMEDIATELY });
     return true;

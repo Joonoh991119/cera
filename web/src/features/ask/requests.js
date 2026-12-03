@@ -73,7 +73,7 @@ export function targetIds(elements, selected) {
 /** A note the server will accept: trimmed, at most NOTE_MAX characters. */
 export const noteOk = (note) => typeof note === "string" && note.trim().length <= NOTE_MAX;
 
-/** Scene box {x,y,w,h} -> viewport rect, Excalidraw's formula (same as features/flow/connect.js toViewport). */
+/** Scene box {x,y,w,h} -> viewport rect: (scene + scroll) × zoom + canvas offset, the editor's own drawing transform (as in features/flow/connect.js toViewport). */
 export function toScreen(b, st) {
   const z = (st && st.zoom && st.zoom.value) || 1;
   return { x: (b.x + st.scrollX) * z + (st.offsetLeft || 0), y: (b.y + st.scrollY) * z + (st.offsetTop || 0), w: b.w * z, h: b.h * z };

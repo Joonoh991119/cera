@@ -254,12 +254,17 @@ class Notices(unittest.TestCase):
 
 class License(unittest.TestCase):
     def test_license_and_spdx(self):
-        """LICENSE has the fractional-indexing CC0 line, and server/*.py, bin/cera and packaging/gen.py start with an SPDX header."""
+        """LICENSE keeps the third-party and font notices but claims no ported code (the stacking keys are Cera's own, server/zkeys.py),
+        and server/*.py, bin/cera and packaging/gen.py start with an SPDX header."""
         lic = (HERE / "LICENSE").read_text(encoding="utf-8")
         self.assertTrue(lic.startswith("MIT License"))
         self.assertIn("Copyright (c) 2026 Joonoh Park and contributors", lic)
-        self.assertRegex(lic, r"fractional-indexing.*\n.*CC0-1\.0")
-        self.assertIn("server/fracindex.py", lic)
+        self.assertNotRegex(lic.lower(), r"\bported\b")
+        self.assertNotIn("fracindex", lic)
+        self.assertFalse((HERE / "server" / "fracindex.py").exists())
+        notices = (HERE / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
+        self.assertNotIn("Code ported into this repository", notices)
+        self.assertIn("Prior work (acknowledged, no code used)", lic)
         self.assertIn("THIRD_PARTY_NOTICES.md", lic)
         self.assertIn("OFL", lic)
         missing = set()

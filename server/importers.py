@@ -311,8 +311,9 @@ def _crop(v) -> Optional[dict]:
 
 
 def clean_element(e) -> Tuple[Optional[dict], Optional[str]]:
-    """One element made by someone else → (full-field element, None) or (None, reason dropped). Fills in the same defaults as Excalidraw 0.18 restore
-    (the live receive path of an open screen does not go through restoreElements, so any empty field would become NaN)."""
+    """One element made by someone else → (full-field element, None) or (None, reason dropped). Every field the element format has is
+    range-checked and a missing or bad one gets the format's neutral value (no angle, solid stroke, full opacity, …): an open tab draws
+    what it receives as is, without filling gaps itself, so any empty field would become NaN on screen."""
     if not isinstance(e, dict):
         return None, "broken"
     t = e.get("type")
@@ -635,7 +636,9 @@ def loads(text):
 
 
 def _decode_payload(text: str) -> Optional[dict]:
-    """Excalidraw payload ({version, encoding:"bstring", compressed, encoded} or the scene JSON as is) → scene document."""
+    """Embedded-scene payload → scene document. The payload is either the scene JSON itself or a wrapper
+    {version, encoding:"bstring", compressed, encoded}: `encoded` holds the scene's UTF-8 bytes as a latin-1 string, zlib-deflated when
+    `compressed` is true. Only a document whose type is "excalidraw" counts as a scene."""
     j = loads(text)
     if isinstance(j, dict) and "encoded" in j:
         if j.get("encoding") != "bstring" or not isinstance(j.get("encoded"), str):
@@ -688,7 +691,10 @@ def _png_texts(data: bytes):
 
 def embedded_scene(data: bytes, mime: Optional[str] = None) -> Optional[dict]:
     """The scene embedded in an image (excalidraw.com 'embed scene' export, Obsidian *.excalidraw.png/svg) → document. None if absent.
-    Same format as Excalidraw 0.18 data/image.ts (decodePngMetadata) and scene/export.ts (decodeSvgBase64Payload)."""
+    Where the exporters put it — read here so such a picture imports as the editable drawing rather than as a flat image:
+      PNG: a tEXt / iTXt chunk whose keyword is SCENE_MIME, its text being the payload (see _decode_payload).
+      SVG: a comment `payload-type:<SCENE_MIME>`, then the payload in base64 between the comments `payload-start` and `payload-end`;
+           a `payload-version:<n>` comment says how the base64 bytes read: version 1 as UTF-8 text, later versions as latin-1 byte text."""
     mime = mime or sniff_mime(data)
     if mime == "image/png":
         for k, t in _png_texts(data):
@@ -723,7 +729,7 @@ def parse(name: str, data: bytes) -> dict:
     skipped: Dict[str, int] = {}
     if ext in IMAGE_EXT or (ext not in DOC_EXT and sniff_mime(data)):
         scene = embedded_scene(data) if sniff_mime(data) in ("image/png", "image/svg+xml") else None
-        if scene is not None:   # an image with an embedded scene — import the scene, not the image (same as Excalidraw)
+        if scene is not None:   # an image with an embedded scene — import the editable scene, not the flat picture
             els, files = _from_excalidraw(scene, skipped)
             return {"kind": "embedded", "title": _title_from(re.sub(r"\.excalidraw(?=\.(png|svg)$)", "", str(name), flags=re.I)),
                     "elements": els, "files": files, "skipped": skipped}

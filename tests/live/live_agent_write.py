@@ -105,7 +105,7 @@ JS_MEASURE = """async (ids) => {
 
 
 def inner_width(box):
-    return ak._inner_max_width(box["w"], box["type"])
+    return ak.label_width(box["w"], box["type"])
 
 
 def run(args) -> dict:
@@ -127,7 +127,7 @@ def run(args) -> dict:
     try:
         with sync_playwright() as p:
             br = getattr(p, args.browser).launch()
-            pg = br.new_context(viewport={"width": 1280, "height": 800}).new_page()
+            pg = br.new_context(viewport={"width": 1280, "height": 800}, locale="ko-KR").new_page()
             errs = []
             t_start = time.time()
             stamp = lambda: "t+%.2fs " % (time.time() - t_start)
@@ -267,6 +267,7 @@ def run(args) -> dict:
             checks["4_wrapped_text_kept"] = bool(wr) and wr["autoResize"] is False and wr["text"] == wrapped["text"]
             checks["4_same_text_after_reload"] = all(after.get(i, {}).get("text") == before[i]["text"] for i in before
                                                      if before[i]["type"] == "text")
+            report["errors_after_reload"] = errs[n0:]
             checks["4_reload_errors_0"] = len(errs) == n0
             report["reload"] = {"before": len(before), "after": len(after)}
             if shots:

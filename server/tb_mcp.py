@@ -1094,7 +1094,7 @@ class Tools:
         labelled = []   # labelled straight edges get room for the label and the arrowheads (a short gap hid the arrow under 'yes')
         for (fr, to, lab, _h), via in zip(pairs, vias):
             if lab and not via:
-                lw, lh = ak.measure_text(ak.wrap_text(lab, 16 * ak.ARROW_LABEL_MIN_WIDTH_RATIO, 16, ak.DEFAULT_FONT), 16, ak.DEFAULT_FONT)
+                lw, lh = ak.measure_text(ak.wrap_text(lab, ak.arrow_label_width(lab, 0, 16, ak.DEFAULT_FONT), 16, ak.DEFAULT_FONT), 16, ak.DEFAULT_FONT)
                 labelled.append((fr, to, lw, lh))
         if labelled:
             centres, vias = lay.make_room(centres, sizes, labelled, vias)
@@ -1716,7 +1716,7 @@ class Tools:
         ff = int(lab.get("fontFamily") or ak.DEFAULT_FONT) if lab else ak.DEFAULT_FONT
         box_set: dict = {}
         if c_el.get("type") == "arrow":
-            limit = max(ak.ARROW_LABEL_WIDTH_FRACTION * float(c_el.get("width") or 0), fs * ak.ARROW_LABEL_MIN_WIDTH_RATIO)
+            limit = ak.arrow_label_width(text, float(c_el.get("width") or 0), fs, ff)
             shown = ak.wrap_text(text, limit, fs, ff)
             w, h = ak.measure_text(shown, fs, ff)
             tmp = {"width": w, "height": h}
@@ -1724,11 +1724,11 @@ class Tools:
         else:
             shape = c_el.get("type")
             bw, bh = float(c_el.get("width") or 0), float(c_el.get("height") or 0)
-            limit = ak._inner_max_width(bw, shape) / ak.LABEL_SLACK
+            limit = ak.label_width(bw, shape) / ak.LABEL_SLACK
             shown = ak.wrap_text(text, max(limit, fs), fs, ff)
             w, h = ak.measure_text(shown, fs, ff)
-            nw = max(bw, float(ak._container_dim(w * ak.LABEL_SLACK, shape)))
-            nh = max(bh, float(ak._container_dim(h, shape)) + (2 * ak.BOUND_TEXT_PADDING if shape == "rectangle" else 0))
+            nw, nh = ak.shape_size(w * ak.LABEL_SLACK, h, shape)
+            nw, nh = max(bw, nw), max(bh, nh)
             if (nw, nh) != (bw, bh):
                 box_set = {"width": nw, "height": nh}
             tmp = {"width": w, "height": h}

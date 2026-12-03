@@ -8,8 +8,8 @@ So every agent write and import merge goes through this factory.
 Field reference: web/node_modules/@excalidraw/excalidraw/dist/types/excalidraw/element/types.d.ts
   (_ExcalidrawElementBase · ExcalidrawTextElement · ExcalidrawLinearElement · ExcalidrawArrowElement ·
    ExcalidrawImageElement · ExcalidrawFrameElement)
-Text line height and in-shape text padding reference: FONT_METADATA, BOUND_TEXT_PADDING,
-  computeContainerDimensionForBoundText · getBoundTextMaxWidth.
+Text line heights are the editor's per-font values (FONT_METADATA). The room a shape leaves for its label (LABEL_ROOM below) is
+  set to match the room the editor gives text when a person later edits the label, so that edit neither spills nor resizes the shape.
 
 Usage (adding to a board):
         els = board_elements                      # elements from GET /boards/:id
@@ -53,21 +53,20 @@ def T(ko: str, en: str) -> str:
     return _load_i18n().T(ko, en)
 
 
-def _load_fracindex():
-    name = "cera_fracindex"
+def _load_zkeys():
+    name = "cera_zkeys"
     mod = sys.modules.get(name)
     if mod is None:
-        spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().with_name("fracindex.py"))
+        spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().with_name("zkeys.py"))
         mod = importlib.util.module_from_spec(spec)
         sys.modules[name] = mod
         spec.loader.exec_module(mod)
     return mod
 
 
-_fi = _load_fracindex()
-generate_key_between = _fi.generate_key_between
-generate_n_keys_between = _fi.generate_n_keys_between
-is_valid_key = _fi.is_valid_key
+_zk = _load_zkeys()
+is_valid_key = _zk.is_valid_key
+keys_after = _zk.keys_after
 
 # ── Constants ─────────────────────────────────────────────────────────
 # Excalidraw FONT_FAMILY integer slots. The default is the Board.jsx FONTS default "meet" (gothic) = Nunito (6).
@@ -78,9 +77,12 @@ DEFAULT_FONT = FONT_NUNITO
 LINE_HEIGHT = {1: 1.25, 2: 1.15, 3: 1.2, 5: 1.25, 6: 1.35, 7: 1.15, 8: 1.25, 9: 1.15}
 LINE_HEIGHT_FALLBACK = 1.25
 MONO_FONTS = {3, 8}          # Cascadia · Comic Shanns — Latin glyphs have uniform width
-BOUND_TEXT_PADDING = 5       # Excalidraw BOUND_TEXT_PADDING
-ARROW_LABEL_WIDTH_FRACTION = 0.7
-ARROW_LABEL_MIN_WIDTH_RATIO = 11
+LABEL_PAD = 5                # gap between a label and the room its shape leaves; the editor keeps 5px when it re-wraps an edited
+                             # label, so a smaller gap here would let the text spill once a person edits it
+# When a person edits an arrow label, the editor re-folds it at 0.7 of the arrow's horizontal span, but never below 11 × the font size.
+# Cera folds at that same width, so the edit keeps the lines the agent wrote (a fact about the editor; differing would re-flow the label).
+ARROW_LABEL_SHARE = 0.7
+ARROW_LABEL_MIN_EM = 11
 BIND_GAP = 6                 # gap between arrow end and box
 INK = "#1e1e1e"              # Board.jsx default ink
 BOX_MIN = (160, 80)          # minimum size even for a short label
@@ -229,7 +231,7 @@ def _line_width(line: str, font_size: Number, font_family: int) -> float:
 
 
 def measure_text(text: str, font_size: Number = 20, font_family: int = DEFAULT_FONT) -> Tuple[float, float]:
-    """Estimated (width, height). height = line count × fontSize × lineHeight (same formula as Excalidraw)."""
+    """Estimated (width, height). height = line count × fontSize × lineHeight — how the editor lays out lines, so heights agree."""
     lines = str(text).replace("\r\n", "\n").split("\n")
     w = max(_line_width(l, font_size, font_family) for l in lines)
     h = len(lines) * _num(font_size, 20) * line_height(font_family)
@@ -289,26 +291,38 @@ def make_text(text: str, x: Number = 0, y: Number = 0, *, font_size: Number = 20
     return e
 
 
-def _container_dim(inner: Number, shape: str) -> float:
-    """Same formula as Excalidraw computeContainerDimensionForBoundText."""
-    inner = math.ceil(inner)
-    pad = BOUND_TEXT_PADDING * 2
-    if shape == "ellipse":
-        return round((inner + pad) / math.sqrt(2) * 2)
-    if shape == "arrow":
-        return inner + pad * 8
-    if shape == "diamond":
-        return 2 * (inner + pad)
-    return inner + pad
+# Label room: a label is an upright rectangle centred in its shape. Per shape, the share of the shape's width and height that such a
+# rectangle can take while its corners stay on or inside the outline (rectangle: all; ellipse: the inscribed square, 1/sqrt 2 of each
+# axis; diamond: half of each axis), and how many LABEL_PADs to keep above and below the text (a rectangle gets a roomier top and bottom).
+LABEL_ROOM = {"rectangle": (1.0, 2), "ellipse": (math.sqrt(0.5), 1), "diamond": (0.5, 1)}
 
 
-def _inner_max_width(w: Number, shape: str) -> float:
-    """Same formula as Excalidraw getBoundTextMaxWidth (the width available to text inside a shape)."""
-    if shape == "ellipse":
-        return round(w / 2 * math.sqrt(2)) - BOUND_TEXT_PADDING * 2
-    if shape == "diamond":
-        return round(w / 2) - BOUND_TEXT_PADDING * 2
-    return w - BOUND_TEXT_PADDING * 2
+def label_width(w: Number, shape: str) -> float:
+    """Widest label line a shape of width w holds (rounded down, so never wider than the outline allows)."""
+    share, _ = LABEL_ROOM.get(shape, LABEL_ROOM["rectangle"])
+    return math.floor(float(w) * share + 1e-9) - 2 * LABEL_PAD
+
+
+def shape_size(tw: Number, th: Number, shape: str) -> Tuple[float, float]:
+    """Smallest (width, height) of a shape whose label room holds a tw × th text (rounded up)."""
+    share, vpads = LABEL_ROOM.get(shape, LABEL_ROOM["rectangle"])
+    room_w = math.ceil(float(tw)) + 2 * LABEL_PAD        # whole pixels first (rounding a float like 243.00000000000003 up, never down),
+    room_h = math.ceil(float(th)) + 2 * vpads * LABEL_PAD    # so the result holds the text by the editor's own exact check too
+    return float(math.ceil(room_w / share - 1e-9)), float(math.ceil(room_h / share - 1e-9))
+
+
+def editor_arrow_label_width(span: Number, font_size: Number = 16) -> float:
+    """The width the editor re-folds an edited arrow label at (see ARROW_LABEL_SHARE)."""
+    return max(ARROW_LABEL_SHARE * max(_num(span), 0.0), ARROW_LABEL_MIN_EM * _num(font_size, 16))
+
+
+def arrow_label_width(text: str, span: Number, font_size: Number = 16, font_family: int = DEFAULT_FONT) -> float:
+    """Fold width for an arrow label: the editor's re-fold width, so a person's edit mostly keeps the lines (the editor measures with the
+    browser's font, so a line that only just fits here can still move) — widened, by Cera's own rule, to the label's longest word
+    (capped at LABEL_MAX_WIDTH) so no word is cut; the editor splits such a word when a person edits the label.
+    span 0 = the arrow is not drawn yet (layout reserving room)."""
+    longest = max((measure_text(w, font_size, font_family)[0] for w in str(text).split()), default=0)
+    return max(editor_arrow_label_width(span, font_size), min(longest, LABEL_MAX_WIDTH))
 
 
 def _center_label(box: Element, label: Element) -> None:
@@ -357,11 +371,11 @@ def make_box(shape: str = "rectangle", label: Optional[str] = None, x: Number = 
     if label is None or str(label) == "":
         return [box]
     raw = str(label)
-    limit = (_inner_max_width(bw, shape) / LABEL_SLACK) if w else max_label_width
+    limit = (label_width(bw, shape) / LABEL_SLACK) if w else max_label_width
     shown = wrap_text(raw, max(limit, font_size * 1.0), font_size, font_family)
     tw, th = measure_text(shown, font_size, font_family)
-    box["width"] = max(bw, float(_container_dim(tw * LABEL_SLACK, shape)))
-    box["height"] = max(bh, float(_container_dim(th, shape)) + (0 if shape != "rectangle" else 2 * BOUND_TEXT_PADDING))
+    need_w, need_h = shape_size(tw * LABEL_SLACK, th, shape)
+    box["width"], box["height"] = max(bw, need_w), max(bh, need_h)
     t = _text_el(shown, 0, 0, font_size=font_size, font_family=font_family, color=color, align="center", valign="middle",
                  container_id=box["id"], original=raw, by=by, id=label_id(box["id"]), frame_id=frame_id)
     _center_label(box, t)
@@ -450,8 +464,7 @@ def make_arrow(from_el: Union[Element, Point], to_el: Union[Element, Point], lab
     out = [arrow]
     if label is not None and str(label) != "":
         raw = str(label)
-        limit = max(ARROW_LABEL_WIDTH_FRACTION * arrow["width"], font_size * ARROW_LABEL_MIN_WIDTH_RATIO)
-        shown = wrap_text(raw, limit, font_size, font_family)
+        shown = wrap_text(raw, arrow_label_width(raw, arrow["width"], font_size, font_family), font_size, font_family)
         t = _text_el(shown, 0, 0, font_size=font_size, font_family=font_family, color=color, align="center",
                      valign="middle", container_id=arrow["id"], original=raw, by=by, id=label_id(arrow["id"]),
                      frame_id=frame_id)
@@ -657,14 +670,9 @@ def tag_graph(el: Element, g: str, k: str, direction: Optional[str] = None) -> E
 
 
 # ── z-order (index) ─────────────────────────────────────────────────
-def index_between(a: Optional[str], b: Optional[str]) -> str:
-    """Key between a and b (same result as JS fractional-indexing generateKeyBetween)."""
-    return generate_key_between(a, b)
-
-
 def _top_key(elements: Iterable[Element]) -> Optional[str]:
-    """Largest index on the board. If m elements have a missing or broken index, Excalidraw (syncInvalidIndices) assigns them
-    after the end; accounting for that worst case, use the last of "m keys after the largest key" (deleted elements count too)."""
+    """Largest index on the board. The editor gives the m elements whose index is missing or broken keys above the largest one when it
+    loads them (Excalidraw syncInvalidIndices); in that worst case they take the next m keys, so the top is the last of those."""
     top, missing = None, 0
     for e in elements or []:
         k = e.get("index") if isinstance(e, dict) else None
@@ -674,18 +682,18 @@ def _top_key(elements: Iterable[Element]) -> Optional[str]:
         else:
             missing += 1
     if missing:
-        top = generate_n_keys_between(top, None, missing)[-1]
+        top = keys_after(top, missing)[-1]
     return top
 
 
 def next_index(elements: Iterable[Element]) -> str:
     """The key after the board's largest index — a new element lands above existing drawings (z)."""
-    return generate_key_between(_top_key(elements), None)
+    return keys_after(_top_key(elements), 1)[0]
 
 
 def assign_indices(elements: Iterable[Element], items: Sequence[Element]) -> List[Element]:
     """Assign items indexes larger than existing elements, in items order (in place)."""
-    keys = generate_n_keys_between(_top_key(elements), None, len(items))
+    keys = keys_after(_top_key(elements), len(items))
     for e, k in zip(items, keys):
         e["index"] = k
     return list(items)

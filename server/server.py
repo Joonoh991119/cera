@@ -14,7 +14,8 @@ Names are collected on the first screen (cookie `wb_user`). If a front proxy dec
 Host allow-list: only 127.0.0.1:PORT, localhost:PORT and [::1]:PORT are accepted (anything else gets 421, to block DNS rebinding).
 To accept other names, use `--allow-host board.example.com` (treated as https) or `--allow-host http://localhost:5173` (vite dev proxy).
 
-Sync rule (same as Excalidraw): per element, the higher version wins; on a tie, the lower versionNonce wins.
+Sync rule: per element the higher version wins, ties go to the lower versionNonce — the rule the Excalidraw editor in each browser also
+applies, so server and tabs agree.
 Deleted elements are kept with isDeleted so they disappear on other people's screens too. Undo only reverts your own actions on your own screen.
 """
 from __future__ import annotations
@@ -349,7 +350,8 @@ class WSConn:
 
 
 def wins(new, old):
-    """Excalidraw rule: the higher version wins; on a tie, the lower versionNonce."""
+    """Does `new` replace `old`? Higher version wins; on a tie the lower versionNonce. Every tab merges with this same rule, so the server
+    must too, or a tab and the server would settle on different copies of one element."""
     if old is None:
         return True
     try:

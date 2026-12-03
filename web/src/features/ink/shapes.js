@@ -1,26 +1,42 @@
 // Pen stroke correction: 'hold for a shape'. A closed hand-drawn loop becomes a clean rectangle, diamond or ellipse. Pure logic (tests: web/tests/shapes.test.mjs).
-// Original code, written from the published idea only (resample, find corners by the ShortStraw 'straw' distance, compare to template outlines).
-// The $1/$P/ShortStraw reference implementations were neither read nor copied (same clean-room rule as straighten.js).
+// Original code. Only three answers are possible, so instead of finding corners in general we ask where the loop goes inside its own bounding box:
+// a box runs through the four corners of its bounds, an ellipse cuts them at 1 - 1/√2 of the way to the middle, a diamond touches only the side middles.
+// Other closed loops can share the ellipse's corner gap (a box tilted 15°, a hexagon), so an ellipse must also head every way evenly: in the units
+// of its own bounds any upright ellipse is a circle, whose direction runs through all angles at an even pace, while a polygon spends its whole
+// length on a few directions. The pen samples a smooth hand motion, so where a quick stroke left only a few points the check first runs a curve
+// through them (the chords between sparse points are the sensor's, not the hand's).
+// Likewise a parallelogram can share the box's corner gap: a box, upright or tilted, never has one pair of sides lying flat along its bounds while
+// the other pair leans.
 //
-// Order: size gate -> closed? (trim a short overshoot, keep a long tail = open) -> resample -> corners -> outline fit to rectangle · diamond · ellipse
-// on the loop's bounds -> no side may be missing (an open U is not a box). When unsure, return null: the stroke stays as drawn (Canva's rule).
+// Order: size gate -> closed? (trim a short overshoot, keep a long tail = open) -> 64 points at equal steps around the loop -> corner gap picks one type
+// (with a no-answer band between types) -> an ellipse must head every way evenly, a box must not be a parallelogram -> that type's outline must fit
+// the loop -> no side may be missing (an open U is not a box).
+// When unsure, return null: the stroke stays as drawn — a wrong guess costs more than a missed one.
 // Writing guard (writingNearby): a loop drawn right after letter-sized strokes in a row is a letter (ㅇ ㅁ), whatever its size; labels and arrows are not writing.
+
+import { lengths, pointsAlong } from "./along.js";
 
 export const SHAPE_MIN_PX = 60;   // Screen px: loops with a smaller diagonal are left alone (plan rule; zoom-aware)
 export const CLOSE_FRAC = 0.2;    // Closed when the start-end gap (after trimming an overshoot) is under this share of the perimeter
 export const TAIL_FRAC = 0.2;     // ... and the trimmed overshoot is at most this share (a longer tail means an open stroke: keep it)
 export const MAX_POINTS = 2048;   // Longer strokes are decimated first (time stays bounded)
 export const WRITE_MS = 1500;     // Strokes finished this long before the loop started count as 'just written'
-const N = 64;                     // Resampled points on the loop
-const W = 3;                      // ShortStraw window (points on each side)
-const FIT_MAX = { rectangle: 0.1, diamond: 0.07, ellipse: 0.08 };   // Accept only when the outline error (share of the diagonal) is below this
-const MARGIN = 1.3;               // ... and the runner-up's error is at least this many times larger
+const N = 64;                     // Points around the loop
+// Corner gap bands (ideal: box 0, ellipse 0.29, diamond 0.5). Hand loops drift about ±0.1 (rounded corners, up to ~7° of tilt, a corner cut
+// by the closing step); a gap between two bands is no answer. Synthetic fixtures: box ≤ 0.17, ellipse 0.24–0.33, diamond ≥ 0.40.
+const BANDS = [["rectangle", -Infinity, 0.195], ["ellipse", 0.215, 0.36], ["diamond", 0.38, Infinity]];
+const SPREAD_K = [4, 5, 6];       // Direction patterns checked: 4 side directions (a box or diamond of any tilt), 5 (pentagon), 6 (hexagon)
+const SPREAD_MAX = 0.45;          // An ellipse: for each pattern, how strongly the loop's directions line up with it (0 = spread evenly, 1 = only
+                                  // those directions) stays below this. Drawn ellipses ≤ 0.41 (quick ones of 9 points too), drawn polygons ≥ 0.5;
+                                  // a circle whose radius ripples ±3% six times reads 0.44, a hexagon with half-rounded corners 0.48.
+const HUG_BAND = 0.05;            // Parallelogram check: a loop point lies along a bounds side when it is within this share of that side's length
+const HUG_FLAT = 0.5, HUG_LEAN = 0.3;   // ... both sides of one pair run along ≥ HUG_FLAT of their length, while neither of the other pair passes HUG_LEAN
+// Accept only when the outline error (share of the diagonal) is below this. Boxes drawn ~10° off sit around 0.1; a box limit of 0.1 itself would
+// also take a few more diamonds drawn 35° off (squarish ones read as boxes 10° off) than the earlier recognizer did.
+const FIT_MAX = { rectangle: 0.098, diamond: 0.07, ellipse: 0.08 };
 const MISSING_SIDE = 0.7;         // A box or diamond side whose middle run this long (share of the side) is not drawn = an open U
-const TYPES = ["rectangle", "diamond", "ellipse"];
 
 const dist = (a, b) => Math.hypot(b[0] - a[0], b[1] - a[1]);
-
-function pathLength(p) { let s = 0; for (let i = 1; i < p.length; i++) s += dist(p[i - 1], p[i]); return s; }
 
 function bounds(p) {
   let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
@@ -28,33 +44,9 @@ function bounds(p) {
   return { x0, y0, x1, y1, w: x1 - x0, h: y1 - y0 };
 }
 
-/** Evenly spaced points along a polyline (n points, the first is the start). closed: also walk the closing segment back to the start */
-export function resample(p, n = N, closed = false) {
-  const pts = closed ? [...p, p[0]] : p;
-  const total = pathLength(pts);
-  if (!total) return Array.from({ length: n }, () => [pts[0][0], pts[0][1]]);
-  const step = total / (closed ? n : n - 1);
-  const out = [[pts[0][0], pts[0][1]]];
-  let acc = 0;
-  for (let i = 1; i < pts.length && out.length < n; i++) {
-    let a = pts[i - 1]; const b = pts[i];
-    let d = dist(a, b);
-    while (acc + d >= step && out.length < n) {
-      const t = (step - acc) / d;
-      a = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
-      out.push(a);
-      d = dist(a, b); acc = 0;
-    }
-    acc += d;
-  }
-  while (out.length < n) out.push([pts[pts.length - 1][0], pts[pts.length - 1][1]]);
-  return out;
-}
-
 /** Closed loop or not. A short overshoot past the start is trimmed at the tail point nearest the start; a long tail means the stroke is open. Returns the trimmed points or null */
 export function closeLoop(p, frac = CLOSE_FRAC, tailFrac = TAIL_FRAC) {
-  const cum = [0];
-  for (let i = 1; i < p.length; i++) cum.push(cum[i - 1] + dist(p[i - 1], p[i]));
+  const cum = lengths(p);
   const L = cum[cum.length - 1];
   if (!L) return null;
   let best = -1, bd = Infinity;
@@ -67,21 +59,95 @@ export function closeLoop(p, frac = CLOSE_FRAC, tailFrac = TAIL_FRAC) {
   return p.slice(0, best + 1);
 }
 
-/** Corner indexes on a closed resampled loop (ShortStraw idea: a short 'straw' across a point means the path turns there) */
-export function corners(loop, w = W) {
-  const n = loop.length;
-  const straw = loop.map((_, i) => dist(loop[(i - w + n) % n], loop[(i + w) % n]));
-  const sorted = [...straw].sort((a, b) => a - b);
-  const t = sorted[n >> 1] * 0.9;
+/**
+  * How far the loop stays out of the corners of its bounds, measured in the bounds' own units (so a wide box and a square read alike).
+  * For each corner: the smallest step, x share + y share, from that corner to any loop point. The answer is the mean of the middle two of the four,
+  * so one sloppy or cut-off corner does not decide. Box ≈ 0, ellipse ≈ 1 - 1/√2 ≈ 0.29, diamond ≈ 0.5.
+  */
+export function cornerGap(loop, b) {
+  const w = b.w || 1, h = b.h || 1;
+  const reach = [Infinity, Infinity, Infinity, Infinity];   // top-left, top-right, bottom-right, bottom-left
+  for (const [x, y] of loop) {
+    const l = (x - b.x0) / w, r = (b.x1 - x) / w, t = (y - b.y0) / h, d = (b.y1 - y) / h;
+    reach[0] = Math.min(reach[0], l + t); reach[1] = Math.min(reach[1], r + t);
+    reach[2] = Math.min(reach[2], r + d); reach[3] = Math.min(reach[3], l + d);
+  }
+  reach.sort((p, q) => p - q);
+  return (reach[1] + reach[2]) / 2;
+}
+
+/** The shape a corner gap stands for, or null between bands */
+export function typeForGap(gap) {
+  const band = BANDS.find(([, lo, hi]) => gap >= lo && gap < hi);
+  return band ? band[0] : null;
+}
+
+/**
+  * How strongly the loop's directions bunch into a polygon pattern, after scaling its bounds to a unit square: walk it in 64 equal steps and, for each
+  * k in SPREAD_K, average the step directions turned k times around the circle. An evenly heading loop (a circle) averages to 0 for every k; a box of
+  * any tilt has only 4 directions (k = 4 → near 1), a hexagon 6, and so on. The answer is the largest of these averages (0–1).
+  */
+export function directionSpread(path, b) {
+  const w = b.w || 1, h = b.h || 1, M = 64;
+  const q = pointsAlong(throughSparse(path).map(([x, y]) => [(x - b.x0) / w, (y - b.y0) / h]), M, { closed: true });
+  const dir = q.map((p, i) => { const n = q[(i + 1) % M]; return Math.atan2(n[1] - p[1], n[0] - p[0]); });
+  let most = 0;
+  for (const k of SPREAD_K) {
+    let c = 0, s = 0;
+    for (const d of dir) { c += Math.cos(k * d); s += Math.sin(k * d); }
+    most = Math.max(most, Math.hypot(c, s) / M);
+  }
+  return most;
+}
+
+/**
+  * A closed path with a curve run through wherever its points are sparse: a step longer than 1/128 of the loop gets extra points on a smooth curve
+  * through its neighbours (each step's parameter grows with the square root of its length, which keeps the curve from looping on uneven steps).
+  * Where the pen left points close together the curve stays on them, so a hand-drawn corner stays a corner.
+  */
+function throughSparse(path) {
+  const p = path.filter((a, i) => i === 0 || dist(a, path[i - 1]) > 1e-6);
+  const n = p.length;
+  if (n < 4) return p;
+  const fine = lengths([...p, p[0]])[n] / 128;
+  const knot = (a, c) => Math.max(1e-9, Math.sqrt(dist(a, c)));
+  const at = (a, c, ta, tc, t) => { const u = (t - ta) / (tc - ta); return [a[0] + (c[0] - a[0]) * u, a[1] + (c[1] - a[1]) * u]; };
   const out = [];
   for (let i = 0; i < n; i++) {
-    if (straw[i] >= t) continue;
-    let isMin = true;   // the smallest straw within the window
-    for (let k = -w; k <= w && isMin; k++) if (k && straw[(i + k + n) % n] < straw[i]) isMin = false;
-    if (isMin && !(out.length && i - out[out.length - 1] <= w)) out.push(i);
+    const p0 = p[(i - 1 + n) % n], p1 = p[i], p2 = p[(i + 1) % n], p3 = p[(i + 2) % n];
+    out.push(p1);
+    const step = dist(p1, p2);
+    if (step <= fine) continue;
+    const t1 = knot(p0, p1), t2 = t1 + knot(p1, p2), t3 = t2 + knot(p2, p3), m = Math.ceil(step / fine);
+    for (let j = 1; j < m; j++) {
+      const t = t1 + ((t2 - t1) * j) / m;
+      const a1 = at(p0, p1, 0, t1, t), a2 = at(p1, p2, t1, t2, t), a3 = at(p2, p3, t2, t3, t);
+      out.push(at(at(a1, a2, 0, t2, t), at(a2, a3, t1, t3, t), t1, t2, t));
+    }
   }
-  if (out.length > 1 && out[0] + n - out[out.length - 1] <= w) out.pop();
   return out;
+}
+
+/** How far the loop runs along each side of its bounds, [top, bottom, left, right], each a share of that side: the extent of the loop points lying
+  * within HUG_BAND × the side's length of it */
+export function sideRuns(loop, b) {
+  const run = (near, axis, len) => {
+    let lo = Infinity, hi = -Infinity;
+    for (const p of loop) if (near(p)) { lo = Math.min(lo, p[axis]); hi = Math.max(hi, p[axis]); }
+    return hi > lo ? (hi - lo) / (len || 1) : 0;
+  };
+  return [run((p) => p[1] - b.y0 <= HUG_BAND * b.w, 0, b.w), run((p) => b.y1 - p[1] <= HUG_BAND * b.w, 0, b.w),
+    run((p) => p[0] - b.x0 <= HUG_BAND * b.h, 1, b.h), run((p) => b.x1 - p[0] <= HUG_BAND * b.h, 1, b.h)];
+}
+
+/**
+  * Parallelogram (or the like) from sideRuns: one pair of opposite sides each has the loop running along ≥ HUG_FLAT of it, while neither side of
+  * the other pair passes HUG_LEAN. A box tilted a little runs along all four sides about equally; a sloppy box with one leaning side still runs
+  * along the opposite one.
+  */
+export function leansLikeParallelogram([top, bottom, left, right]) {
+  const leans = (flat, lean) => Math.min(...flat) >= HUG_FLAT && Math.max(...lean) <= HUG_LEAN;
+  return leans([top, bottom], [left, right]) || leans([left, right], [top, bottom]);
 }
 
 function outline(type, b, m = 96) {
@@ -144,7 +210,7 @@ const decimate = (p, max = MAX_POINTS) => {
 
 /**
   * points: freedraw points (relative to the element). opts: { zoom } (the size gate is in screen px).
-  * Returns { type: 'rectangle'|'diamond'|'ellipse', x, y, width, height, err, corners } in the same coordinates, or null to leave the stroke unchanged.
+  * Returns { type: 'rectangle'|'diamond'|'ellipse', x, y, width, height, err, gap } in the same coordinates, or null to leave the stroke unchanged.
  */
 export function recognizeShape(points, { zoom = 1, minPx = SHAPE_MIN_PX } = {}) {
   if (!points || points.length < 4) return null;   // a fast touch box can arrive as 5–6 points
@@ -153,21 +219,18 @@ export function recognizeShape(points, { zoom = 1, minPx = SHAPE_MIN_PX } = {}) 
   if (Math.hypot(raw.w, raw.h) * (zoom || 1) < minPx) return null;
   const closed = closeLoop(pts);
   if (!closed) return null;
-  const loop = resample(closed, N, true);
+  const loop = pointsAlong(closed, N, { closed: true });
   const b = bounds(loop);
   if (Math.min(b.w, b.h) < 0.15 * Math.max(b.w, b.h)) return null;   // a flat loop (scribble on a line) is not a shape
-  const k = corners(loop).length;
-  // Corners pick the family: a box has 3–6 corners, an ellipse at most 2. A diamond's wide corners are often missed, so 2–6.
-  // A box against an ellipse outline is off only near its corners, so the outline error alone does not separate them.
-  // One spurious corner on a wobbly circle is forgiven when the ellipse fits far better than either polygon.
-  const all = TYPES.map((t) => ({ t, e: fitError(loop, t, b) }));
-  const eE = all[2].e, ePoly = Math.min(all[0].e, all[1].e);
-  const fits = all.filter(({ t }) => (t === "ellipse" ? k <= 2 || (k === 3 && eE * 2.5 < ePoly) : t === "rectangle" ? k >= 3 && k <= 6 : k >= 2 && k <= 6))
-    .sort((x, y) => x.e - y.e);
-  if (!fits.length || !(fits[0].e < FIT_MAX[fits[0].t]) || (fits[1] && fits[1].e < fits[0].e * MARGIN)) return null;
-  const { t: type, e } = fits[0];
-  if (type !== "ellipse" && missingSide(resample(closed, N, false), type, b, 0.12 * Math.min(b.w, b.h)) >= MISSING_SIDE) return null;
-  return { type, x: b.x0, y: b.y0, width: b.w, height: b.h, err: e, corners: k };
+  const gap = cornerGap(loop, b);
+  const type = typeForGap(gap);
+  if (!type) return null;
+  if (type === "ellipse" && directionSpread(closed, b) >= SPREAD_MAX) return null;   // a few side directions: a tilted box or diamond, a hexagon
+  if (type === "rectangle" && leansLikeParallelogram(sideRuns(pointsAlong(closed, 2 * N, { closed: true }), b))) return null;   // a parallelogram
+  const err = fitError(loop, type, b);
+  if (!(err < FIT_MAX[type])) return null;
+  if (type !== "ellipse" && missingSide(pointsAlong(closed, N), type, b, 0.12 * Math.min(b.w, b.h)) >= MISSING_SIDE) return null;
+  return { type, x: b.x0, y: b.y0, width: b.w, height: b.h, err, gap };
 }
 
 /**
