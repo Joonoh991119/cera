@@ -431,6 +431,12 @@ class Board:
                     return
             self._announce_saved(upto)
 
+    def stacked(self):
+        """Every element, bottom to top (call under the lock). `self.elements` keeps arrival order, and a person who moves something in
+        front or behind changes only its key; a tab that loads the list would take the list order for the stacking order and re-key
+        whatever disagrees — that tab alone would fall back to the old order. So a whole board always leaves the server in key order."""
+        return _sibling("zkeys").stack_order(self.elements.values())
+
     def merge(self, elements, client):
         took = []
         with self.lock:
@@ -1898,7 +1904,7 @@ def make_handler(store: Store, dist: Path, trust_header: str | None, test_user: 
             sub = m.group(2) or ""
             if sub == "":
                 with b.lock:
-                    els = list(b.elements.values())
+                    els = b.stacked()
                 files = sorted(p.name for p in (b.root / "files").glob("*")) if (b.root / "files").is_dir() else []
                 return self.send(200, {"meta": b.meta_public(), "elements": els, "files": files, "seq": b.seq, "pver": b.pver, "epoch": EPOCH})
             if sub == "/poll":
@@ -2003,7 +2009,7 @@ def make_handler(store: Store, dist: Path, trust_header: str | None, test_user: 
                 old = b.sockets.get(client)
                 b.sockets[client] = conn
                 if epoch != EPOCH or since > b.seq or (b.log and since < b.log[0][0] - 1):
-                    first = {"t": "reset", "epoch": EPOCH, "seq": b.seq, "saved": b.saved_seq, "elements": list(b.elements.values())}   # included so the client does not have to come back for it
+                    first = {"t": "reset", "epoch": EPOCH, "seq": b.seq, "saved": b.saved_seq, "elements": b.stacked()}   # included so the client does not have to come back for it
                 else:
                     evs = [{"seq": n, "event": e, "data": d} for (n, frm, e, d) in b.log if n > since and frm != client]
                     first = {"t": "hello", "epoch": EPOCH, "seq": b.seq, "saved": b.saved_seq, "events": evs}

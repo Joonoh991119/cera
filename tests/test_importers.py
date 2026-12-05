@@ -412,6 +412,24 @@ class Cli(unittest.TestCase):
                 pass
             time.sleep(0.1)
 
+    def test_export_is_bottom_to_top(self):
+        """A person moved things in front and behind after drawing them (only the keys changed). The exported file lists the elements
+        by key, since whatever opens the file takes list order for stacking order. Erased elements are left out as before."""
+        st = self.st()
+        port, bid = st["port"], st["board"]
+        els = [{"id": i, "type": "rectangle", "x": 0, "y": 0, "width": 10, "height": 10, "version": 1, "versionNonce": 1, "index": k, "isDeleted": gone}
+               for i, k, gone in (("p", "a2", False), ("q", "a0", False), ("gone", "a0V", True), ("r", "a1", False), ("s", "Zz", False))]
+        code, _ = raw(port, "POST", f"/api/whiteboard/boards/{bid}/elements", keyh(st["edit_key"]), {"client": "t", "elements": els})
+        self.assertEqual(code, 200)
+        self.wait_saved(bid, 4)
+        self.assertEqual([e["id"] for e in self.board_json(bid)], ["p", "q", "r", "s"])   # kept as it arrived
+        for name in ("running", "stopped"):
+            out = self.t / name
+            self.run_cli("export", self.sid, "--out", str(out))
+            got = json.loads(next(out.glob("*.excalidraw")).read_text())["elements"]
+            self.assertEqual([(e["id"], e["index"]) for e in got], [("s", "Zz"), ("q", "a0"), ("r", "a1"), ("p", "a2")], name)
+            self.run_cli("stop", self.sid)
+
     def test_export_merge_twice_new_roundtrip_running_and_stopped(self):
         st = self.st()
         port, bid = st["port"], st["board"]

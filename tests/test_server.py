@@ -185,6 +185,59 @@ class Api(unittest.TestCase):
         st, me = self.call("GET", "/api/whiteboard/me")
         self.assertEqual((me["short"], me["color"]), ("길동", self.store.color_for("홍길동")))
 
+    def test_board_leaves_the_server_bottom_to_top(self):
+        """backlog 'Order after a reload': a person sends an element behind the others (only its key and version change). A tab that loads
+        the board must get the list in that order — it takes list order for stacking order and would re-key whatever disagrees."""
+        st, b = self.call("POST", "/api/whiteboard/boards", {"title": "순서"})
+        bid = b["id"]
+        post = lambda els: self.call("POST", f"/api/whiteboard/boards/{bid}/elements", {"client": "c1", "elements": els})[1]["accepted"]
+        order = lambda: [(e["id"], e["index"]) for e in self.call("GET", f"/api/whiteboard/boards/{bid}")[1]["elements"]]
+        drawn = [{"id": i, "type": "rectangle", "version": 1, "versionNonce": 1, "index": k} for i, k in (("p", "a0"), ("q", "a1"), ("r", "a2"))]
+        self.assertEqual(post(drawn), 3)
+        self.assertEqual(order(), [("p", "a0"), ("q", "a1"), ("r", "a2")])
+        self.assertEqual(post([{**drawn[2], "version": 2, "index": "Zz"}]), 1)            # r to the back
+        self.assertEqual(order(), [("r", "Zz"), ("p", "a0"), ("q", "a1")])
+        self.assertEqual(post([{**drawn[1], "version": 2, "index": "ZzV"}]), 1)           # q back by one: between r and p
+        self.assertEqual(order(), [("r", "Zz"), ("q", "ZzV"), ("p", "a0")])
+        self.assertEqual(post([{**drawn[1], "version": 3, "index": "Zy", "isDeleted": True}]), 1)   # an erased element is placed by its key too
+        self.assertEqual([i for i, _ in order()], ["q", "r", "p"])
+        self.assertEqual(post([{"id": "n", "type": "rectangle", "version": 1, "versionNonce": 1}]), 1)   # no key yet: on top
+        self.assertEqual(post([{"id": "o", "type": "rectangle", "version": 1, "versionNonce": 1, "index": "Zx"}]), 1)
+        ids = lambda: [e["id"] for e in self.call("GET", f"/api/whiteboard/boards/{bid}")[1]["elements"]]
+        self.assertEqual(ids(), ["o", "q", "r", "p", "n"])
+        # the board reads back the same after a restart from disk
+        self.store.get(bid).save()
+        again = srv.Store(Path(self.tmp.name)).get(bid)
+        self.assertEqual([e["id"] for e in again.stacked()], ["o", "q", "r", "p", "n"])
+
+    def test_websocket_reset_is_bottom_to_top(self):
+        """A reconnecting tab that gets the whole board in the first message (reset) gets it in stacking order too."""
+        import os, socket, struct
+        st, b = self.call("POST", "/api/whiteboard/boards", {"title": "ws 순서"})
+        els = [{"id": i, "type": "rectangle", "version": 1, "versionNonce": 1, "index": k} for i, k in (("p", "a2"), ("q", "a0"), ("r", "a1"))]
+        self.call("POST", f"/api/whiteboard/boards/{b['id']}/elements", {"client": "c1", "elements": els})
+        host, port = self.httpd.server_address
+        s = socket.create_connection((host, port), timeout=5)
+        self.addCleanup(s.close)
+        key = base64.b64encode(os.urandom(16)).decode()
+        s.sendall((f"GET /api/whiteboard/boards/{b['id']}/ws?client=w9&since=0&epoch=stale HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                   f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nX-Cera-User: tester\r\n\r\n").encode())
+        f = s.makefile("rb")
+        self.assertIn(b"101", f.readline())
+        while f.readline() not in (b"\r\n", b""):
+            pass
+        first = None
+        for _ in range(3):
+            h = f.read(2); op, n = h[0] & 0x0F, h[1] & 0x7F
+            if n == 126: n = struct.unpack(">H", f.read(2))[0]
+            elif n == 127: n = struct.unpack(">Q", f.read(8))[0]
+            data = f.read(n)
+            if op == 1 and json.loads(data).get("t") == "reset":
+                first = json.loads(data)
+                break
+        self.assertIsNotNone(first)
+        self.assertEqual([e["id"] for e in first["elements"]], ["q", "r", "p"])
+
     def test_presence_view_and_summon(self):
         """view is passed through as-is; wrong or oversized values are dropped (the previous value is kept). Fields not sent keep their previous value. summon uses the server's clock and later ones are larger."""
         st, b = self.call("POST", "/api/whiteboard/boards", {"title": "따라가기"})

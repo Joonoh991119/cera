@@ -15,6 +15,7 @@ import random
 import re
 import shutil
 import subprocess
+import time
 import unittest
 from pathlib import Path
 
@@ -169,6 +170,73 @@ class ZKeys(unittest.TestCase):
             self.skipTest("node 또는 web/node_modules/fractional-indexing 없음")
         for k, nxt in zip(cands, js["after"]):
             self.assertEqual(zk.is_valid_key(k), nxt is not None, k)
+
+
+class StackOrder(unittest.TestCase):
+    """backlog 'Order after a reload': a whole board is handed out bottom to top by key, whatever order the elements arrived in."""
+
+    def el(self, i, key):
+        return {"id": i, "index": key}
+
+    def ids(self, els):
+        return [e["id"] for e in zk.stack_order(els)]
+
+    def test_by_key_not_by_arrival(self):
+        # three drawn in order, then a person sends the last one behind the first: only its key changes
+        els = [self.el("p", "a0"), self.el("q", "a1"), self.el("r", "Zz")]
+        self.assertEqual(self.ids(els), ["r", "p", "q"])
+        self.assertEqual(self.ids([self.el("p", "a1"), self.el("q", "a0V"), self.el("r", "a0")]), ["r", "q", "p"])
+        self.assertEqual(self.ids([self.el("p", "b00"), self.el("q", "az"), self.el("r", "Yzz")]), ["r", "q", "p"])   # plain string order across lengths
+
+    def test_same_key_goes_by_id(self):
+        # two people can give the same key at the same moment; every tab then puts the smaller id below
+        self.assertEqual(self.ids([self.el("m", "a1"), self.el("b", "a1"), self.el("z", "a0")]), ["z", "b", "m"])
+        self.assertEqual(self.ids([self.el("b", "a1"), self.el("m", "a1"), self.el("z", "a0")]), ["z", "b", "m"])
+
+    def test_no_key_goes_on_top_in_the_order_given(self):
+        for bad in (None, "", "a", "a00", 7, "a0 "):
+            els = [self.el("p", "a5"), self.el("x", bad), self.el("q", "a1"), self.el("y", bad)]
+            self.assertEqual(self.ids(els), ["q", "p", "x", "y"], bad)
+        self.assertEqual(self.ids([self.el("x", None), self.el("y", None), self.el("p", "Zz")]), ["p", "x", "y"])
+        self.assertEqual(self.ids([{"id": "y"}, {"id": "x"}, {"id": "z"}]), ["y", "x", "z"])   # a board with no keys at all keeps its order
+        self.assertEqual(self.ids([]), [])
+        odd = ["not an element", self.el("p", "a0")]
+        self.assertEqual(zk.stack_order(odd), [odd[1], odd[0]])
+        # the key picked for something new is above every place a tab may give the ones without a key
+        els = [self.el("p", "a5"), self.el("x", None), self.el("y", None)]
+        self.assertGreater(ak.next_index(els), zk.keys_after("a5", 2)[-1])
+
+    def test_new_list_same_objects_any_iterable(self):
+        els = {"p": self.el("p", "a1"), "q": self.el("q", "a0")}
+        before = json.dumps(els)
+        out = zk.stack_order(els.values())
+        self.assertIsInstance(out, list)
+        self.assertIs(out[0], els["q"])
+        self.assertIs(out[1], els["p"])
+        self.assertEqual(json.dumps(els), before)
+        self.assertEqual(list(els), ["p", "q"])
+
+    def test_a_loading_tab_has_nothing_to_rewrite(self):
+        # a tab keeps a loaded list as it is exactly when the keys are valid and strictly ascending in list order
+        rnd = random.Random(20261205)
+        keys = zk.keys_after("Yzz", 300) + ["a0V", "a0G", "a1zzzV", "Zzz"] + zk.keys_after("z" * 27, 5)
+        self.assertEqual(len(set(keys)), len(keys))
+        for _ in range(20):
+            rnd.shuffle(keys)
+            out = [e["index"] for e in zk.stack_order([self.el("e%d" % i, k) for i, k in enumerate(keys)])]
+            self.assertTrue(all(a < b for a, b in zip(out, out[1:])))
+            self.assertEqual(sorted(out), sorted(keys))
+
+    def test_large_board_is_quick(self):
+        rnd = random.Random(3)
+        keys = zk.keys_after(None, 20000)
+        rnd.shuffle(keys)
+        els = [self.el("e%d" % i, k) for i, k in enumerate(keys)]
+        t0 = time.perf_counter()
+        out = zk.stack_order(els)
+        took = time.perf_counter() - t0
+        self.assertEqual([e["index"] for e in out], sorted(keys))
+        self.assertLess(took, 1.0, took)   # runs under the board lock on every full load
 
 
 class Factory(unittest.TestCase):

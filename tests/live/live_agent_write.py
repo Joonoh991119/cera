@@ -132,7 +132,10 @@ def run(args) -> dict:
             t_start = time.time()
             stamp = lambda: "t+%.2fs " % (time.time() - t_start)
             pg.on("pageerror", lambda e: errs.append(stamp() + "pageerror: " + str(e)[:300]))
-            pg.on("console", lambda m: errs.append(stamp() + "console.error: " + m.text[:300]) if m.type == "error" else None)
+            # Chromium logs this as an error on every load: the editor bundle registers an `unload` listener, which newer Chromium no longer
+            # allows by default. Nothing on the board depends on it, so it is not counted (it also shows before anything is drawn).
+            notice = "unload is not allowed in this document"
+            pg.on("console", lambda m: errs.append(stamp() + "console.error: " + m.text[:300]) if m.type == "error" and notice not in m.text else None)
             bad = []
             pg.on("response", lambda r: bad.append("%d %s" % (r.status, r.url.split("?")[0])) if r.status >= 400 else None)
             pg.goto(url)

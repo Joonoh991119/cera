@@ -311,6 +311,7 @@ cd web && npm ci && npm run build && npm test        # build the UI and run the 
 python3 -m unittest discover -s tests -q             # server, CLI, MCP and installer tests
 python3 packaging/gen.py --check                     # generated manifests match the source (run in CI)
 python3 tests/live/live_rough.py                     # end-to-end: ✦ Ask AI → scripted agent → proposal card → Replace (needs Playwright)
+python3 tests/live/live_order.py                     # two tabs: move something behind, reload, the order stays (needs Playwright)
 python3 server/server.py --data /tmp/tb --edit-key dev   # → http://127.0.0.1:8790/?k=dev
 scripts/release-dist.sh && gh release create v<version> web/cera-dist.tar.gz   # release the UI bundle
 ```

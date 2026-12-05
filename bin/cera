@@ -764,7 +764,7 @@ def cmd_export(a):
     n = 0
     for bj in sorted((SITES / st["id"] / "data" / "boards").glob("*/board.json")):
         d = json.loads(bj.read_text(encoding="utf-8"))
-        els = [e for e in d.get("elements", []) if not e.get("isDeleted")]
+        els = [e for e in load_module("zkeys").stack_order(d.get("elements", [])) if not e.get("isDeleted")]   # bottom to top: the file is opened by list order
         files = {}
         for e in els:
             fid = e.get("fileId")
