@@ -1,8 +1,8 @@
 # Backlog
 
-Work toward "rough sketch → concrete with your agent". Branch `feat/rough-to-concrete`.
+Work toward "rough sketch → concrete with your agent".
 
-## Done on the branch (not released yet)
+## Released in 0.6.0
 
 - Tab render queue: open browser tabs render snapshots, LaTeX math and mermaid for the agent, using lease tokens.
 - MCP basics: element positions in `board_read`, undirected lines and arrow heads, `board_wait` waits until people stop drawing, agent cursor cleared on exit.
@@ -21,7 +21,7 @@ Work toward "rough sketch → concrete with your agent". Branch `feat/rough-to-c
 ## Next (planned)
 
 1. **Smoke and measurement** — four-device smoke, end-to-end measurement on the fixed sketch set (round trip, tool calls, recognition), first-time-user review.
-2. **Human UX check** before merging and releasing (real MathJax and mermaid rendering, phone layout at 360–375 px, real iOS keyboard, WebKit and Firefox, exports without proposal cards).
+2. **Human UX check** — not done before 0.6.0, still wanted (real MathJax and mermaid rendering, phone layout at 360–375 px, real iOS keyboard, WebKit and Firefox, exports without proposal cards).
 3. **Recognition loop** (proposal, not scoped yet) — one-shot read with kind + text/LaTeX + uncertain spots and alternatives, fix-before-replace on the card, opt-in local correction log, a scoring CLI.
 
 ## Known limits
