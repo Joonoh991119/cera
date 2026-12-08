@@ -12,7 +12,7 @@ description: Cera 코드(web/src · server · bin)에 기능을 구현하는 방
 | `web/src/Board.jsx` | 보드 화면 전부(도구 막대 TOOLS · 글꼴 FONTS · SIZES · 색 · 폰 글 입력 시트 · 수식 창 MathDialog · 메뉴 · PNG 저장 `savePng`). 큰 파일 — 새 기능은 `web/src/features/` 로 |
 | `web/src/transport.js` | WebSocket ↔ HTTP 롱폴링, 보냄 → ack → saved |
 | `web/src/math.js` | MathJax(TeX → SVG), 쓸 때만 dynamic import |
-| `web/src/textstyle.js` · `mathgate.js` | 순수 로직(시험 있음) |
+| `web/src/features/fonts/restyle.js` · `web/src/mathgate.js` | 순수 로직(시험 있음) |
 | `web/src/kfonts*.css` | 한글 글꼴을 Excalidraw 글꼴 칸에 unicode-range 로 붙임. `scripts/fetch-kfonts.py` 가 생성 |
 | `server/server.py` | 표준 라이브러리 서버. 요소 병합 `wins()`, 파일(이미지 data URL ≤10 MB, png/jpeg/gif/webp/svg), 한 번 2000 요소 |
 | `bin/cera` | CLI(start/list/links/stop/export/delete), dist 내려받기 |
@@ -38,7 +38,7 @@ description: Cera 코드(web/src · server · bin)에 기능을 구현하는 방
 
 ## 의존성
 - 무거운 것은 dynamic import(쓸 때만). 새 의존성은 MIT/Apache-2.0/OFL 만. 출처를 `LICENSE`(제3자 고지 절) 또는 파일 머리 주석에 남긴다.
-- drawio(Apache-2.0)에서 코드를 옮기면 원 파일 경로와 라이선스를 주석에 적는다.
+- **남의 코드 · 문장을 옮기지 않는다 — 다른 도구에서는 '무엇이 왜 좋은가' 만 고르고(체리피킹), Cera 의 자료 구조 · 제약에 맞게 다시 설계해 직접 구현한다(distill). 포트 · 복사 · 구조째 따라 쓰기는 라이선스가 허용해도 하지 않는다. npm 의존성으로 쓰는 것과 형식 · 프로토콜 호환은 괜찮다.** 주석 · 문서도 같다: 다른 프로젝트의 문장을 옮기지 않고, 기능을 '○○ 의 것' 으로 소개하지 않는다(호환 사실 — 파일 형식 · 충돌 규칙 · 내보내기 대상 — 과 번들 의존성의 라이선스 고지는 그대로 둔다). 호환 때문에 결과가 같아야 하는 곳은 '형식이 그렇다' 고 적고, 구현은 Cera 가 필요한 만큼만 직접 쓴다.
 
 ## 빌드 · 시험
 ```bash

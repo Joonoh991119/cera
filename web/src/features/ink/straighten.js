@@ -2,6 +2,8 @@
 // The stroke stays a freedraw element (not converted to a line, so thickness, eraser and color behave the same). Only points are replaced with points on the start-to-end line.
 // Original code. The $1/$P recognizers (New BSD) were neither read nor copied.
 
+import { lengths, pointsAlong, valuesAlong } from "./along.js";
+
 export const HOLD_MS = 450;        // Holding this long counts as a pause
 export const HOLD_PX = 3;          // Screen px: jitter within this counts as holding still (mouse and pen)
 export const HOLD_PX_TOUCH = 5;    // Fingers jitter more
@@ -38,18 +40,9 @@ export function maxTurn(points, { tail = TAIL_PX, samples = 12 } = {}) {
   while (i0 < i1 && dist(points[i0], a) <= tail) i0++;
   while (i1 > i0 && dist(points[i1], b) <= tail) i1--;
   const core = [a, ...points.slice(i0, i1 + 1), b];
-  const cum = [0];
-  for (let i = 1; i < core.length; i++) cum.push(cum[i - 1] + dist(core[i - 1], core[i]));
-  const total = cum[cum.length - 1];
-  if (!total) return 0;
-  const pts = [];
-  let j = 1;
-  for (let k = 0; k <= samples; k++) {
-    const at = (k / samples) * total;
-    while (j < core.length - 1 && cum[j] < at) j++;
-    const seg = cum[j] - cum[j - 1] || 1, t = Math.min(1, Math.max(0, (at - cum[j - 1]) / seg));
-    pts.push([core[j - 1][0] + (core[j][0] - core[j - 1][0]) * t, core[j - 1][1] + (core[j][1] - core[j - 1][1]) * t]);
-  }
+  const cum = lengths(core);
+  if (!cum[cum.length - 1]) return 0;
+  const pts = pointsAlong(core, samples + 1);
   let worst = 0;
   for (let k = 1; k < pts.length - 1; k++) {
     const u = [pts[k][0] - pts[k - 1][0], pts[k][1] - pts[k - 1][1]], v = [pts[k + 1][0] - pts[k][0], pts[k + 1][1] - pts[k][1]];
@@ -87,24 +80,6 @@ export function medianStep(points) {
   return d[d.length >> 1];
 }
 
-/** Pressure value at each cumulative-length ratio (0–1): carries the original stroke's thickness profile over to the line (one forward sweep, O(n + m)) */
-function pressuresAlong(points, pressures, n) {
-  const cum = [0];
-  for (let i = 1; i < points.length; i++) cum.push(cum[i - 1] + dist(points[i - 1], points[i]));
-  const total = cum[cum.length - 1];
-  const out = [];
-  let i = 1;
-  for (let k = 0; k < n; k++) {
-    if (!total) { out.push(pressures[0]); continue; }
-    const at = (k / (n - 1)) * total;
-    while (i < cum.length - 1 && cum[i] < at) i++;
-    const seg = cum[i] - cum[i - 1] || 1;
-    const t = Math.min(1, Math.max(0, (at - cum[i - 1]) / seg));
-    out.push(pressures[i - 1] + (pressures[i] - pressures[i - 1]) * t);
-  }
-  return out;
-}
-
 /**
   * To a straight line: the start point stays, and points are spaced evenly up to the end point (angle-snapped with Shift). pressures has the same length as points (or is returned as an empty array).
   * Returns: { points, pressures }
@@ -122,10 +97,10 @@ export function straighten(points, pressures = [], { snap = false, maxPoints = 4
     out.push([a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f]);
   }
   out[0] = [a[0], a[1]];
-  return { points: out, pressures: real ? pressuresAlong(points, pressures, n) : [] };
+  return { points: out, pressures: real ? valuesAlong(points, pressures, n) : [] };
 }
 
-/** Bounds of points: same as Excalidraw's getSizeFromPoints (the freedraw width/height) */
+/** Size of a freedraw element: the extent of its points — the element format stores width/height this way, so the editor's hit box matches */
 export function sizeOf(points) {
   let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
   for (const [x, y] of points) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }

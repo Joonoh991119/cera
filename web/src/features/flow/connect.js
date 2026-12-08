@@ -4,7 +4,7 @@ import { tr } from "../../i18n.js";
 // Creating the next box with '+' reuses Excalidraw 0.18's FlowChartCreator (the Cmd/Ctrl+arrow engine) as is.
 // That engine places a box of the same shape, size and color where it does not overlap existing branches, attaches an elbow arrow to both ends (fixedPoint),
 // and a single undo removes both. FlowChartCreator is not a public API, so it is invoked with a pair of key events (arrow keydown -> Cmd/Ctrl keyup).
-// Only the idea of 'quick connect' was taken from drawio (no code).
+// Cera's part is the '+' handles: from a selected box, one tap adds the next box and a bound arrow, so a flow can be drawn with a finger and no keyboard.
 
 /** Items in the shape popup: type is the Excalidraw tool, arrowType is the arrow style (elbow = bent) */
 export const SHAPES = [
@@ -34,7 +34,7 @@ export function currentShape(tool, arrowType, lastId) {
   return SHAPES.find((s) => s.id === lastId) || SHAPES[0];
 }
 
-const FLOW_NODE = new Set(["rectangle", "diamond", "ellipse"]);   // same as Excalidraw isFlowchartNodeElement
+const FLOW_NODE = new Set(["rectangle", "diamond", "ellipse"]);   // the shapes the editor's flowchart engine accepts as a node: '+' is shown only where the engine will act
 
 /** The element if the selection is exactly one flowchart box, otherwise null */
 export function selectedNode(elements, selectedIds) {
@@ -62,7 +62,7 @@ export function plusSpots(box, size, gap = 14, topExtra = 22) {
   ];
 }
 
-/** Scene box -> screen box (same formula as Excalidraw sceneCoordsToViewportCoords) */
+/** Scene box -> screen box: (scene + scroll) × zoom + canvas offset — the editor draws the scene this way, so a '+' placed by it sits on the box */
 export function toViewport(el, st) {
   const z = (st.zoom && st.zoom.value) || 1;
   return { x: (el.x + st.scrollX) * z + (st.offsetLeft || 0), y: (el.y + st.scrollY) * z + (st.offsetTop || 0), w: el.width * z, h: el.height * z };
@@ -75,7 +75,7 @@ export function canShowPlus(st) {
     && !st.selectionElement && !st.openDialog && !st.editingLinearElement && !st.croppingElementId;
 }
 
-/** Same formula as Excalidraw's Cmd/Ctrl check (KEYS.CTRL_OR_CMD): if it differs, the engine won't recognize the key */
+/** Which modifier counts as Cmd/Ctrl: Apple platforms use Meta, others Ctrl. Must agree with the editor's own check, or the engine ignores the key pair */
 export const isDarwin = (platform) => /Mac|iPod|iPhone|iPad/.test(platform || "");
 
 /** A pair of key events that invoke FlowChartCreator (create -> release = insert) */

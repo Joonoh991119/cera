@@ -8,8 +8,8 @@ So every agent write and import merge goes through this factory.
 Field reference: web/node_modules/@excalidraw/excalidraw/dist/types/excalidraw/element/types.d.ts
   (_ExcalidrawElementBase · ExcalidrawTextElement · ExcalidrawLinearElement · ExcalidrawArrowElement ·
    ExcalidrawImageElement · ExcalidrawFrameElement)
-Text line height and in-shape text padding reference: FONT_METADATA, BOUND_TEXT_PADDING,
-  computeContainerDimensionForBoundText · getBoundTextMaxWidth.
+Text line heights are the editor's per-font values (FONT_METADATA). The room a shape leaves for its label (LABEL_ROOM below) is
+  set to match the room the editor gives text when a person later edits the label, so that edit neither spills nor resizes the shape.
 
 Usage (adding to a board):
         els = board_elements                      # elements from GET /boards/:id
@@ -28,6 +28,7 @@ Standard library only; importable on Python 3.9.
 from __future__ import annotations
 
 import importlib.util
+import json
 import math
 import secrets
 import sys
@@ -52,21 +53,20 @@ def T(ko: str, en: str) -> str:
     return _load_i18n().T(ko, en)
 
 
-def _load_fracindex():
-    name = "cera_fracindex"
+def _load_zkeys():
+    name = "cera_zkeys"
     mod = sys.modules.get(name)
     if mod is None:
-        spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().with_name("fracindex.py"))
+        spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().with_name("zkeys.py"))
         mod = importlib.util.module_from_spec(spec)
         sys.modules[name] = mod
         spec.loader.exec_module(mod)
     return mod
 
 
-_fi = _load_fracindex()
-generate_key_between = _fi.generate_key_between
-generate_n_keys_between = _fi.generate_n_keys_between
-is_valid_key = _fi.is_valid_key
+_zk = _load_zkeys()
+is_valid_key = _zk.is_valid_key
+keys_after = _zk.keys_after
 
 # ── Constants ─────────────────────────────────────────────────────────
 # Excalidraw FONT_FAMILY integer slots. The default is the Board.jsx FONTS default "meet" (gothic) = Nunito (6).
@@ -77,9 +77,12 @@ DEFAULT_FONT = FONT_NUNITO
 LINE_HEIGHT = {1: 1.25, 2: 1.15, 3: 1.2, 5: 1.25, 6: 1.35, 7: 1.15, 8: 1.25, 9: 1.15}
 LINE_HEIGHT_FALLBACK = 1.25
 MONO_FONTS = {3, 8}          # Cascadia · Comic Shanns — Latin glyphs have uniform width
-BOUND_TEXT_PADDING = 5       # Excalidraw BOUND_TEXT_PADDING
-ARROW_LABEL_WIDTH_FRACTION = 0.7
-ARROW_LABEL_MIN_WIDTH_RATIO = 11
+LABEL_PAD = 5                # gap between a label and the room its shape leaves; the editor keeps 5px when it re-wraps an edited
+                             # label, so a smaller gap here would let the text spill once a person edits it
+# When a person edits an arrow label, the editor re-folds it at 0.7 of the arrow's horizontal span, but never below 11 × the font size.
+# Cera folds at that same width, so the edit keeps the lines the agent wrote (a fact about the editor; differing would re-flow the label).
+ARROW_LABEL_SHARE = 0.7
+ARROW_LABEL_MIN_EM = 11
 BIND_GAP = 6                 # gap between arrow end and box
 INK = "#1e1e1e"              # Board.jsx default ink
 BOX_MIN = (160, 80)          # minimum size even for a short label
@@ -228,7 +231,7 @@ def _line_width(line: str, font_size: Number, font_family: int) -> float:
 
 
 def measure_text(text: str, font_size: Number = 20, font_family: int = DEFAULT_FONT) -> Tuple[float, float]:
-    """Estimated (width, height). height = line count × fontSize × lineHeight (same formula as Excalidraw)."""
+    """Estimated (width, height). height = line count × fontSize × lineHeight — how the editor lays out lines, so heights agree."""
     lines = str(text).replace("\r\n", "\n").split("\n")
     w = max(_line_width(l, font_size, font_family) for l in lines)
     h = len(lines) * _num(font_size, 20) * line_height(font_family)
@@ -288,26 +291,38 @@ def make_text(text: str, x: Number = 0, y: Number = 0, *, font_size: Number = 20
     return e
 
 
-def _container_dim(inner: Number, shape: str) -> float:
-    """Same formula as Excalidraw computeContainerDimensionForBoundText."""
-    inner = math.ceil(inner)
-    pad = BOUND_TEXT_PADDING * 2
-    if shape == "ellipse":
-        return round((inner + pad) / math.sqrt(2) * 2)
-    if shape == "arrow":
-        return inner + pad * 8
-    if shape == "diamond":
-        return 2 * (inner + pad)
-    return inner + pad
+# Label room: a label is an upright rectangle centred in its shape. Per shape, the share of the shape's width and height that such a
+# rectangle can take while its corners stay on or inside the outline (rectangle: all; ellipse: the inscribed square, 1/sqrt 2 of each
+# axis; diamond: half of each axis), and how many LABEL_PADs to keep above and below the text (a rectangle gets a roomier top and bottom).
+LABEL_ROOM = {"rectangle": (1.0, 2), "ellipse": (math.sqrt(0.5), 1), "diamond": (0.5, 1)}
 
 
-def _inner_max_width(w: Number, shape: str) -> float:
-    """Same formula as Excalidraw getBoundTextMaxWidth (the width available to text inside a shape)."""
-    if shape == "ellipse":
-        return round(w / 2 * math.sqrt(2)) - BOUND_TEXT_PADDING * 2
-    if shape == "diamond":
-        return round(w / 2) - BOUND_TEXT_PADDING * 2
-    return w - BOUND_TEXT_PADDING * 2
+def label_width(w: Number, shape: str) -> float:
+    """Widest label line a shape of width w holds (rounded down, so never wider than the outline allows)."""
+    share, _ = LABEL_ROOM.get(shape, LABEL_ROOM["rectangle"])
+    return math.floor(float(w) * share + 1e-9) - 2 * LABEL_PAD
+
+
+def shape_size(tw: Number, th: Number, shape: str) -> Tuple[float, float]:
+    """Smallest (width, height) of a shape whose label room holds a tw × th text (rounded up)."""
+    share, vpads = LABEL_ROOM.get(shape, LABEL_ROOM["rectangle"])
+    room_w = math.ceil(float(tw)) + 2 * LABEL_PAD        # whole pixels first (rounding a float like 243.00000000000003 up, never down),
+    room_h = math.ceil(float(th)) + 2 * vpads * LABEL_PAD    # so the result holds the text by the editor's own exact check too
+    return float(math.ceil(room_w / share - 1e-9)), float(math.ceil(room_h / share - 1e-9))
+
+
+def editor_arrow_label_width(span: Number, font_size: Number = 16) -> float:
+    """The width the editor re-folds an edited arrow label at (see ARROW_LABEL_SHARE)."""
+    return max(ARROW_LABEL_SHARE * max(_num(span), 0.0), ARROW_LABEL_MIN_EM * _num(font_size, 16))
+
+
+def arrow_label_width(text: str, span: Number, font_size: Number = 16, font_family: int = DEFAULT_FONT) -> float:
+    """Fold width for an arrow label: the editor's re-fold width, so a person's edit mostly keeps the lines (the editor measures with the
+    browser's font, so a line that only just fits here can still move) — widened, by Cera's own rule, to the label's longest word
+    (capped at LABEL_MAX_WIDTH) so no word is cut; the editor splits such a word when a person edits the label.
+    span 0 = the arrow is not drawn yet (layout reserving room)."""
+    longest = max((measure_text(w, font_size, font_family)[0] for w in str(text).split()), default=0)
+    return max(editor_arrow_label_width(span, font_size), min(longest, LABEL_MAX_WIDTH))
 
 
 def _center_label(box: Element, label: Element) -> None:
@@ -356,11 +371,11 @@ def make_box(shape: str = "rectangle", label: Optional[str] = None, x: Number = 
     if label is None or str(label) == "":
         return [box]
     raw = str(label)
-    limit = (_inner_max_width(bw, shape) / LABEL_SLACK) if w else max_label_width
+    limit = (label_width(bw, shape) / LABEL_SLACK) if w else max_label_width
     shown = wrap_text(raw, max(limit, font_size * 1.0), font_size, font_family)
     tw, th = measure_text(shown, font_size, font_family)
-    box["width"] = max(bw, float(_container_dim(tw * LABEL_SLACK, shape)))
-    box["height"] = max(bh, float(_container_dim(th, shape)) + (0 if shape != "rectangle" else 2 * BOUND_TEXT_PADDING))
+    need_w, need_h = shape_size(tw * LABEL_SLACK, th, shape)
+    box["width"], box["height"] = max(bw, need_w), max(bh, need_h)
     t = _text_el(shown, 0, 0, font_size=font_size, font_family=font_family, color=color, align="center", valign="middle",
                  container_id=box["id"], original=raw, by=by, id=label_id(box["id"]), frame_id=frame_id)
     _center_label(box, t)
@@ -449,8 +464,7 @@ def make_arrow(from_el: Union[Element, Point], to_el: Union[Element, Point], lab
     out = [arrow]
     if label is not None and str(label) != "":
         raw = str(label)
-        limit = max(ARROW_LABEL_WIDTH_FRACTION * arrow["width"], font_size * ARROW_LABEL_MIN_WIDTH_RATIO)
-        shown = wrap_text(raw, limit, font_size, font_family)
+        shown = wrap_text(raw, arrow_label_width(raw, arrow["width"], font_size, font_family), font_size, font_family)
         t = _text_el(shown, 0, 0, font_size=font_size, font_family=font_family, color=color, align="center",
                      valign="middle", container_id=arrow["id"], original=raw, by=by, id=label_id(arrow["id"]),
                      frame_id=frame_id)
@@ -555,6 +569,64 @@ def make_frame(name: Optional[str] = None, x: Number = 0, y: Number = 0, w: Numb
     return e
 
 
+PROPOSAL_PREFIX = "prop-"   # server.py PROP_PREFIX: the anchor of proposal <pid> is element prop-<pid>
+PROPOSAL_PAD = 12           # the anchor's dashed box sits this far outside the result
+PROPOSAL_COLOR = "#1d8a5b"  # web/src/features/ask/ask.css .wb-ask-proposed
+
+
+def proposal_of(e: Element) -> Optional[dict]:
+    """customData.cera.proposal of a proposal anchor (WP-6), or None."""
+    p = _dict(_dict(_dict(e).get("customData")).get("cera")).get("proposal") if isinstance(e, dict) else None
+    return p if isinstance(p, dict) and isinstance(p.get("pid"), str) else None
+
+
+def result_fp(e: Element, typeset: Optional[set] = None) -> str:
+    """What a person can change on a proposal's result element, as one string (server.py result_fp is the same): where it is and its text (a formula: its
+    LaTeX, size, colour, flip and turn); for an arrow, what it joins. A formula being typeset changes none of these (only its file, size and render state)."""
+    def r(v, nd=1):
+        try:   # an integer too large for a float (a person can post one) is no number here
+            return round(float(v), nd) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
+        except OverflowError:
+            return None
+    if e.get("type") == "arrow":
+        ends = [(e.get(k) or {}).get("elementId") if isinstance(e.get(k), dict) else None for k in ("startBinding", "endBinding")]
+        if any(isinstance(i, str) and i in (typeset or ()) for i in ends):   # the typeset moves arrows bound to a formula: only what it joins
+            return json.dumps(["a"] + ends, ensure_ascii=False)
+        return json.dumps(["v", e.get("version")], ensure_ascii=False)
+    if is_typeset(e):   # a formula: the tab's typeset changes width, height, file and version later - where it is, its turn and what the math
+        cd = e.get("customData") if isinstance(e.get("customData"), dict) else {}   # dialog sets (LaTeX, size, colour; the typeset keeps those)
+        sc = e.get("scale") if isinstance(e.get("scale"), list) and len(e.get("scale")) == 2 else [1, 1]   # a flip; absent means not flipped
+        return json.dumps([r(e.get("x")), r(e.get("y")), cd.get("latex") if isinstance(cd.get("latex"), str) else None, r(e.get("angle") or 0, 3),
+                           r(cd.get("size")), cd.get("color") if isinstance(cd.get("color"), str) else None, [r(sc[0]), r(sc[1])]], ensure_ascii=False)
+    return json.dumps(["v", e.get("version")], ensure_ascii=False)   # anything else: any change (size too) is a person's
+
+
+def is_typeset(e) -> bool:
+    """A result a tab typesets after it is placed (a formula image): its version is not the agent's to keep."""
+    cd = e.get("customData") if isinstance(e.get("customData"), dict) else {}
+    return e.get("type") == "image" and isinstance(cd.get("latex"), str)
+
+
+def make_anchor(pid: str, result_box: Tuple[float, float, float, float], *, rid: Optional[str], sources: Sequence[str],
+                results: Sequence[str], src_box: Optional[Tuple[float, float, float, float]], note: str = "",
+                uncertain: Optional[list] = None, drift: int = 0, agent: str = "", by: Optional[str] = None,
+                result_els: Optional[Sequence[Element]] = None) -> Element:
+    """The proposal anchor: a locked dashed box around the result (people cannot grab or erase it by accident). The card on screen is drawn
+    over it; exports leave it out (web/src/features/export/exporters.js). Its record is what the server's apply / revert act on."""
+    x0, y0, x1, y1 = result_box
+    pad = PROPOSAL_PAD
+    rec = {"pid": pid, "rid": rid, "sources": list(sources), "results": list(results), "status": "proposed",
+           "home": [x0 - pad, y0 - pad], "src_box": list(src_box) if src_box else None, "deleted": [],
+           "note": note, "uncertain": list(uncertain or []), "drift": int(drift), "agent": agent}
+    if result_els is not None:   # what the result looked like when placed: the agent may withdraw it only while nobody changed it
+        ts = {r["id"] for r in result_els if isinstance(r, dict) and is_typeset(r)}
+        rec["fp"] = {r["id"]: result_fp(r, ts) for r in result_els if isinstance(r, dict) and isinstance(r.get("id"), str)}
+    e = _base("rectangle", x0 - pad, y0 - pad, x1 - x0 + 2 * pad, y1 - y0 + 2 * pad, by=by, id=PROPOSAL_PREFIX + pid,
+              stroke=PROPOSAL_COLOR, roundness={"type": 3}, custom={"cera": {"proposal": rec}})
+    e.update(strokeStyle="dashed", locked=True, opacity=60)
+    return e
+
+
 def make_image(file_id: str, w: Number, h: Number, x: Number = 0, y: Number = 0, *, latex: Optional[str] = None,
                by: Optional[str] = None, id: Optional[str] = None, frame_id: Optional[str] = None) -> Element:
     """Image element. The file (data URL) is uploaded separately via POST /files — before the element. With latex, it is displayed as a formula."""
@@ -598,14 +670,9 @@ def tag_graph(el: Element, g: str, k: str, direction: Optional[str] = None) -> E
 
 
 # ── z-order (index) ─────────────────────────────────────────────────
-def index_between(a: Optional[str], b: Optional[str]) -> str:
-    """Key between a and b (same result as JS fractional-indexing generateKeyBetween)."""
-    return generate_key_between(a, b)
-
-
 def _top_key(elements: Iterable[Element]) -> Optional[str]:
-    """Largest index on the board. If m elements have a missing or broken index, Excalidraw (syncInvalidIndices) assigns them
-    after the end; accounting for that worst case, use the last of "m keys after the largest key" (deleted elements count too)."""
+    """Largest index on the board. The editor gives the m elements whose index is missing or broken keys above the largest one when it
+    loads them (Excalidraw syncInvalidIndices); in that worst case they take the next m keys, so the top is the last of those."""
     top, missing = None, 0
     for e in elements or []:
         k = e.get("index") if isinstance(e, dict) else None
@@ -615,18 +682,18 @@ def _top_key(elements: Iterable[Element]) -> Optional[str]:
         else:
             missing += 1
     if missing:
-        top = generate_n_keys_between(top, None, missing)[-1]
+        top = keys_after(top, missing)[-1]
     return top
 
 
 def next_index(elements: Iterable[Element]) -> str:
     """The key after the board's largest index — a new element lands above existing drawings (z)."""
-    return generate_key_between(_top_key(elements), None)
+    return keys_after(_top_key(elements), 1)[0]
 
 
 def assign_indices(elements: Iterable[Element], items: Sequence[Element]) -> List[Element]:
     """Assign items indexes larger than existing elements, in items order (in place)."""
-    keys = generate_n_keys_between(_top_key(elements), None, len(items))
+    keys = keys_after(_top_key(elements), len(items))
     for e, k in zip(items, keys):
         e["index"] = k
     return list(items)
@@ -881,6 +948,8 @@ def describe(elements: Iterable[Element], page: Optional[int] = None) -> Tuple[s
     In page order (frame customData.tbPage), top→bottom and left→right within a page. With page=k, only that page.
     Text is written as the original (originalText). Does not crash on broken elements (no coordinates, NaN, odd types)."""
     live = [e for e in elements or [] if isinstance(e, dict) and not e.get("isDeleted") and _sid(e.get("id"))]
+    props = [e for e in live if proposal_of(e)]   # proposal anchors (WP-6): one '제안' line each at the end, not a box
+    live = [e for e in live if not proposal_of(e)]
     by_id = {e["id"]: e for e in live}
     labels: Dict[str, Element] = {}
     orphans = set()   # bound text whose container element is gone (deleted)
@@ -1076,7 +1145,28 @@ def describe(elements: Iterable[Element], page: Optional[int] = None) -> Tuple[s
                     lines.append(ind + T("손글씨 획 %d개(위치를 알 수 없음)", "%d ink stroke(s) (position unknown)") % len(loose))
                 s_strokes.append({"page": pid, "count": len(more), "bbox": _fmt_box(bb) if bb else None,
                                   "ids": [s["id"] for s in more], "rest": True})
+    s_props = []
+    for e in sorted(props, key=lambda e: (_num(e.get("y")), _num(e.get("x")))):
+        p = proposal_of(e)
+        st = "applied" if p.get("status") == "applied" else "proposed"
+        src, res = p.get("sources"), p.get("results")
+        n_src, n_res = len(src) if isinstance(src, list) else 0, len(res) if isinstance(res, list) else 0
+        line = T("제안 [%s] %s · 원본 %d개 → 결과 %d개", "proposal [%s] %s · %d original(s) → %d result element(s)") % (
+            _clip(p["pid"], 64), T("바꿈(원래대로 가능)", "applied (can be reverted)") if st == "applied" else T("사람이 고르기를 기다림", "waiting for a person"),
+            n_src, n_res)
+        if isinstance(p.get("rid"), str):
+            line += T(" · 요청 [%s]", " · request [%s]") % _clip(p["rid"], 40)
+        if isinstance(p.get("drift"), int) and p["drift"] > 0:
+            line += T(" · 읽은 뒤 바뀜 %d", " · changed after reading: %d") % p["drift"]
+        if isinstance(p.get("note"), str) and p["note"]:
+            line += T(" · 메모 %s", " · note %s") % json.dumps(_clip(p["note"], 200), ensure_ascii=False)
+        b = element_bbox(e)
+        lines.append(line + (" " + at_text(b) if b else ""))
+        s_props.append({"pid": p["pid"], "id": e["id"], "status": st, "request": p.get("rid") if isinstance(p.get("rid"), str) else None,
+                        "sources": n_src, "results": n_res, "bbox": _fmt_box(b) if b else None})
     whole = scene_bbox(live)
     structured = {"counts": counts, "pages": s_pages, "items": s_items, "links": s_links, "strokes": s_strokes,
                   "bbox": _fmt_box(whole) if whole else None}
+    if s_props:
+        structured["proposals"] = s_props
     return "\n".join(lines), structured

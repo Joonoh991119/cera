@@ -26,10 +26,6 @@ Liberation Sans 1.05 (Copyright 2007 Red Hat, Inc., digitized data Ascender Corp
 
 Gaegu, Noto Sans KR, Nanum Pen Script, Black Han Sans, Nanum Gothic Coding, Jua, Nanum Myeongjo, Dokdo, Poor Story, Do Hyeon — SIL Open Font License 1.1. Copyright notices and the license text: `web/public/kfonts/LICENSE.txt` (shipped as `kfonts/LICENSE.txt` in the bundle).
 
-## Code ported into this repository
-
-- `server/fracindex.py` — from rocicorp/fractional-indexing (CC0-1.0).
-
 ## npm packages (225, production dependencies from `web/package-lock.json`)
 
 | Package | Version | License |

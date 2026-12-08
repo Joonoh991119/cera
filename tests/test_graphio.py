@@ -12,7 +12,7 @@ HERE = Path(__file__).resolve().parents[1]
 
 def _load(name):
     key = "cera_" + name
-    if key not in sys.modules:   # agentkit loads its siblings (i18n, fracindex) the same way
+    if key not in sys.modules:   # agentkit loads its siblings (i18n, zkeys) the same way
         spec = importlib.util.spec_from_file_location(key, HERE / "server" / f"{name}.py")
         mod = importlib.util.module_from_spec(spec)
         sys.modules[key] = mod

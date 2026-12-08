@@ -1,10 +1,10 @@
 {
   "name": "cera-web",
   "private": true,
-  "version": "0.5.0",
+  "version": "0.6.0",
   "license": "MIT",
   "type": "module",
-  "description": "Cera — Excalidraw(MIT) 위 다중 사용자 화이트보드. 빌드 결과는 dist/ (같은 출처 정적 파일).",
+  "description": "Cera 웹 앱 — 링크 하나로 여는 다중 사용자 화이트보드(그리기 엔진: Excalidraw, MIT). 빌드 결과는 dist/ (같은 출처 정적 파일).",
   "scripts": {
     "build": "vite build",
     "dev": "vite",

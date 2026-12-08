@@ -412,6 +412,24 @@ class Cli(unittest.TestCase):
                 pass
             time.sleep(0.1)
 
+    def test_export_is_bottom_to_top(self):
+        """A person moved things in front and behind after drawing them (only the keys changed). The exported file lists the elements
+        by key, since whatever opens the file takes list order for stacking order. Erased elements are left out as before."""
+        st = self.st()
+        port, bid = st["port"], st["board"]
+        els = [{"id": i, "type": "rectangle", "x": 0, "y": 0, "width": 10, "height": 10, "version": 1, "versionNonce": 1, "index": k, "isDeleted": gone}
+               for i, k, gone in (("p", "a2", False), ("q", "a0", False), ("gone", "a0V", True), ("r", "a1", False), ("s", "Zz", False))]
+        code, _ = raw(port, "POST", f"/api/whiteboard/boards/{bid}/elements", keyh(st["edit_key"]), {"client": "t", "elements": els})
+        self.assertEqual(code, 200)
+        self.wait_saved(bid, 4)
+        self.assertEqual([e["id"] for e in self.board_json(bid)], ["p", "q", "r", "s"])   # kept as it arrived
+        for name in ("running", "stopped"):
+            out = self.t / name
+            self.run_cli("export", self.sid, "--out", str(out))
+            got = json.loads(next(out.glob("*.excalidraw")).read_text())["elements"]
+            self.assertEqual([(e["id"], e["index"]) for e in got], [("s", "Zz"), ("q", "a0"), ("r", "a1"), ("p", "a2")], name)
+            self.run_cli("stop", self.sid)
+
     def test_export_merge_twice_new_roundtrip_running_and_stopped(self):
         st = self.st()
         port, bid = st["port"], st["board"]
@@ -571,6 +589,34 @@ class Mcp(unittest.TestCase):
 
 
 # ───────────────────────────── edge cases
+    def test_board_at_last_integer_keys(self):
+        """09 plan WP-10 r1 U2: a board imported as new keeps keys at the very last integer part; board_add and a merge import onto it
+        still work, and their keys are valid, above the old top and in order."""
+        self.call("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "claude-code", "version": "1"}})
+        self.p.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
+        self.p.stdin.flush()
+        sid = self.tool("site_open", {"tunnel": "none"})["structuredContent"]["site"]
+        top = "z" * 27
+        els = ak.make_box("rectangle", None, 0, 0, 100, 60) + ak.make_box("rectangle", None, 200, 0, 100, 60)
+        els[0]["index"], els[1]["index"] = "z" * 26 + "y", top
+        f = self.t / "end.excalidraw"
+        f.write_text(json.dumps({"type": "excalidraw", "version": 2, "elements": els, "files": {}}))
+        r = self.tool("board_import", {"path": str(f), "mode": "new", "title": "끝"})
+        self.assertFalse(r.get("isError"), r)
+        bid = r["structuredContent"]["board"]
+        r = self.tool("board_add", {"board": bid, "items": [{"kind": "box", "label": "A"}, {"kind": "box", "label": "B"}]})
+        self.assertFalse(r.get("isError"), r)
+        r = self.tool("board_import", {"path": str(f), "board": bid})
+        self.assertFalse(r.get("isError"), r)
+        st = json.loads((self.t / "home" / "sites" / sid / "state.json").read_text())
+        _, d = raw(st["port"], "GET", "/api/whiteboard/boards/" + bid, keyh(st["edit_key"]))
+        keys = [e["index"] for e in d.get("elements", d.get("board", {}).get("elements", []))]
+        self.assertEqual(len(keys), 2 + 4 + 2)
+        self.assertTrue(all(ak.is_valid_key(k) for k in keys), keys)
+        new = sorted(k for k in keys if k > top)
+        self.assertEqual(len(new), 6)
+
+
 def scene_doc(eid="embedded1"):
     return {"type": "excalidraw", "version": 2, "source": "x", "elements": ak.make_box("rectangle", "품은 장면", 0, 0, id=eid), "files": {}}
 
@@ -600,7 +646,7 @@ def svg_with_scene(scene, version=2):
 
 
 class R1Embedded(unittest.TestCase):
-    """A PNG or SVG that embeds a scene imports that scene rather than an image (as Excalidraw does). An ordinary image stays an image."""
+    """A PNG or SVG that embeds a scene imports that scene (the editable drawing) rather than a flat image. An ordinary image stays an image."""
 
     def test_png_svg_with_scene(self):
         for name, data in (("d.excalidraw.png", png_with_scene(scene_doc())), ("d.excalidraw.svg", svg_with_scene(scene_doc(), 2)),

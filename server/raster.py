@@ -12,6 +12,7 @@ Prototype: _workspace/tests/rough/raster.py.
 from __future__ import annotations
 
 import math
+import random
 import struct
 import time
 import zlib
@@ -24,6 +25,9 @@ IMAGE_FILL = 236
 MAX_SCALE = 4.0    # never blow a tiny selection up more than this (same as the tab renderer's renderScale)
 MAX_PIXELS = 1568 * 1568
 MAX_STROKE = 64.0  # stroke width cap (board units) — one absurd width must not shrink the whole picture to nothing
+PEN_THIN = 0.08    # thin render (WP-9): pen radius at most this x letter height (stroke <= 0.16 x letter)
+PEN_PLAIN = 2.25   # thin render without a letter height: the radius the default pen (1.5) draws
+HL_GRAY = 215      # thin render: a see-through stroke (highlighter) stays this light, not a dark thin line
 BUDGET_S = 4.0     # default time budget of one render (pure Python holds the GIL; past this it stops with RasterTimeout)
 
 
@@ -223,8 +227,8 @@ def _head(tip: Pt, prev: Pt, kind, sw: float) -> List[List[Pt]]:
     return [[wings[0], tip, wings[1]]]
 
 
-def shapes_of(e, mono: bool) -> List[tuple]:
-    """Drawing ops for one element: ("line", pts, gray, radius_board) · ("fill", polygon, gray)."""
+def shapes_of(e, mono: bool, pen_max: Optional[float] = None) -> List[tuple]:
+    """Drawing ops for one element: ("line", pts, gray, radius_board) · ("fill", polygon, gray). pen_max caps a freedraw radius."""
     t = e.get("type")
     x, y, w, h = _f(e.get("x")), _f(e.get("y")), _f(e.get("width")), _f(e.get("height"))
     a = _f(e.get("angle"))
@@ -240,6 +244,11 @@ def shapes_of(e, mono: bool) -> List[tuple]:
         xs, ys = [p[0] for p in pts], [p[1] for p in pts]
         pts = _rot(pts, (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2, a)
         r = sw * 1.5 if t == "freedraw" else sw / 2   # Excalidraw pen: perfect-freehand size = strokeWidth * 4.25 with thinning -> about 3x the width on average
+        if t == "freedraw" and pen_max is not None:
+            if _f(e.get("opacity"), 100) < 100:   # highlighter: keep its width, draw it light
+                g = max(g, HL_GRAY)
+            else:
+                r = min(r, max(0.25, pen_max))
         ops.append(("line", pts, g, r))
         if t == "arrow" and len(pts) >= 2:
             for kind, tip, rest in ((e.get("endArrowhead"), pts[-1], pts[-2::-1]), (e.get("startArrowhead"), pts[0], pts[1:])):
@@ -384,12 +393,12 @@ class Canvas:
             self.capsule(p, q, r, g)
 
 
-def bounds(elements: Iterable[dict], mono: bool = True) -> Optional[Tuple[float, float, float, float]]:  # noqa: C901
+def bounds(elements: Iterable[dict], mono: bool = True, pen_max: Optional[float] = None) -> Optional[Tuple[float, float, float, float]]:  # noqa: C901
     """Board bounds (x0, y0, x1, y1) of what would be drawn, including stroke thickness."""
     x0 = y0 = math.inf
     x1 = y1 = -math.inf
     for e in elements:
-        for op in shapes_of(e, mono):
+        for op in shapes_of(e, mono, pen_max):
             r = op[3] if op[0] == "line" else 0.0
             for px, py in op[1]:
                 x0, y0, x1, y1 = min(x0, px - r), min(y0, py - r), max(x1, px + r), max(y1, py + r)
@@ -403,8 +412,9 @@ def fit_scale(w: float, h: float, max_edge: int, want: Optional[float] = None) -
 
 def render(elements: Sequence[dict], max_edge: int = 1024, scale: Optional[float] = None, pad: float = 16, mono: bool = True,
            frame: Optional[dict] = None, crop: Optional[Tuple[float, float, float, float]] = None, budget_s: float = BUDGET_S,
-           cancelled=lambda: False) -> dict:
+           cancelled=lambda: False, pen_max: Optional[float] = None) -> dict:
     """-> {png, width, height, scale, x0, y0, count}. frame: crop to that page (no padding), as the tab renderer's exportingFrame.
+    pen_max: cap of a freedraw radius in board units (the thin render for thick pens); None = as before.
     crop (x, y, w, h): crop to that region (intersected with the drawing + pad), as the tab's regionPlan. Raises RasterTimeout past budget_s or when cancelled()."""
     t_end = time.monotonic() + budget_s
     els = [e for e in elements if isinstance(e, dict) and not e.get("isDeleted")]
@@ -412,7 +422,7 @@ def render(elements: Sequence[dict], max_edge: int = 1024, scale: Optional[float
         x0, y0 = _f(frame.get("x")), _f(frame.get("y"))
         bw, bh = max(1.0, _f(frame.get("width"))), max(1.0, _f(frame.get("height")))
     else:
-        b = bounds(els, mono)
+        b = bounds(els, mono, pen_max)
         if b is None:
             raise ValueError("nothing to draw")
         x0, y0, x1, y1 = b[0] - pad, b[1] - pad, b[2] + pad, b[3] + pad
@@ -434,7 +444,7 @@ def render(elements: Sequence[dict], max_edge: int = 1024, scale: Optional[float
               [e for e in els if e.get("type") not in ("frame", "magicframe", "image")]
     for e in ordered:   # time-based: check() runs before every element, every op and (Canvas.tick) every filled shape
         check()
-        for op in shapes_of(e, mono):
+        for op in shapes_of(e, mono, pen_max):
             check()
             pts = [((px - x0) * s, (py - y0) * s) for px, py in op[1]]
             if op[0] == "line":
@@ -449,9 +459,9 @@ def render(elements: Sequence[dict], max_edge: int = 1024, scale: Optional[float
     return {"png": png, "width": W, "height": H, "scale": s, "x0": x0, "y0": y0, "count": len(els)}
 
 
-def char_height(elements: Iterable[dict]) -> Optional[float]:
+def char_height(elements: Iterable[dict], points: bool = False) -> Optional[float]:
     """Typical letter height in board units: median font size of text, else the median height of small pen strokes (handwritten letters).
-    board_snapshot scales so this becomes about 56 px (plan 09 B4)."""
+    board_snapshot scales so this becomes about 56 px (plan 09 B4). points: the strokes' point boxes, without the pen width (WP-9 r3)."""
     fs = sorted(_f(e.get("fontSize")) for e in elements if e.get("type") == "text" and _f(e.get("fontSize")) > 0)
     if fs:
         return fs[len(fs) // 2]
@@ -459,7 +469,120 @@ def char_height(elements: Iterable[dict]) -> Optional[float]:
     for e in elements:
         if e.get("type") == "freedraw":
             b = element_box(e)
+            if points:
+                p = _point_box(e)
+                b = p and (p[0], p[1], p[2] - p[0], p[3] - p[1])
             if b and 4 < max(b[2], b[3]) < 150:
                 hs.append(max(b[3], b[2] * 0.6))
     hs.sort()
     return hs[len(hs) // 2] if len(hs) >= 3 else None
+
+
+def pen_stroke_height(elements: Iterable[dict]) -> Optional[float]:
+    """Lower median height of the pen strokes' point boxes (flat ones left out), in board units — a letter height of last resort for a few long
+    strokes (a word or a line written in one stroke), where char_height has too little to go by."""
+    hs = sorted(b[3] - b[1] for b in (_point_box(e) for e in elements if e.get("type") == "freedraw")
+                if b and b[3] - b[1] > 4 and b[3] - b[1] >= 0.1 * (b[2] - b[0]))
+    return hs[(len(hs) - 1) // 2] if hs else None   # the lower median: of a tall bracket and one letter, the letter
+
+
+def _point_box(e) -> Optional[Tuple[float, float, float, float]]:
+    """(x0, y0, x1, y1) of a stroke's points on the board, without its pen width."""
+    if not _f(e.get("angle")):   # quick path (whole boards of strokes): plain finite numbers, else the careful one below
+        try:
+            raw = e.get("points") or []
+            xs, ys = [p[0] for p in raw], [p[1] for p in raw]
+            if xs and math.isfinite(sum(xs) + sum(ys)):
+                x, y = _f(e.get("x")), _f(e.get("y"))
+                return x + min(xs), y + min(ys), x + max(xs), y + max(ys)
+        except (TypeError, KeyError, IndexError):
+            pass
+    pts = _pts(e)
+    if not pts:
+        return None
+    x, y = _f(e.get("x")), _f(e.get("y"))
+    pts = [(x + p[0], y + p[1]) for p in pts]
+    a = _f(e.get("angle"))
+    if a:
+        xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+        pts = _rot(pts, (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2, a)
+    xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+LH_SAMPLE = 300    # pen_letter_height measures at most this many strokes (a fixed-seed sample), the neighbours come from all of them
+LH_NEAR = 400      # ... and looks at most this many neighbours of one stroke
+
+
+def pen_letter_height(elements: Iterable[dict]) -> Optional[float]:  # noqa: C901
+    """Letter height of handwriting in board units, from the strokes' points (their boxes grow with the pen width). One letter is often
+    several strokes (Hangul jamo, t, =): each stroke counts with the strokes it touches (gap up to 0.3 x the median letter stroke, one
+    step, so a fraction does not chain into one tall letter). Shapes drawn with the pen are not letters (review r2): a stroke whose box
+    holds a stroke at most half its size (a circle or box around a label) or one over 3 x the median stroke (an edge, a long line) is
+    not measured, nor counted with a letter it touches (a holder: when 2 x the letter's size or more). Flat strokes (bars, dashes: height < 0.1 x width) are left out. The height
+    is the 2/3 quantile of those (one step leaves stacked jamo such as 글 short, so the median falls low); None without one taller than 4.
+    Many strokes: LH_SAMPLE of them, drawn with a fixed seed (the same each time), with their neighbours from a grid of all of them."""
+    bs = [b for b in (_point_box(e) for e in elements if e.get("type") == "freedraw") if b]
+    bs = [b for b in bs if b[3] - b[1] >= 0.1 * (b[2] - b[0])]
+    if not bs:
+        return None
+    ext = [max(b[2] - b[0], b[3] - b[1]) for b in bs]
+    n = len(bs)
+    sample = sorted(random.Random(n).sample(range(n), LH_SAMPLE)) if n > LH_SAMPLE else list(range(n))   # fixed seed: the same each time
+    cs = max(1.0, sorted(ext[i] for i in sample)[len(sample) // 2])   # grid cell: about one stroke
+    grid: Dict[Tuple[int, int], List[int]] = {}
+    wide: List[int] = []   # strokes over many cells are checked against everything
+    for i, b in enumerate(bs):
+        gx0, gy0, gx1, gy1 = int(b[0] // cs), int(b[1] // cs), int(b[2] // cs), int(b[3] // cs)
+        if (gx1 - gx0 + 1) * (gy1 - gy0 + 1) > 400:
+            wide.append(i)
+            continue
+        for gx in range(gx0, gx1 + 1):
+            for gy in range(gy0, gy1 + 1):
+                grid.setdefault((gx, gy), []).append(i)
+
+    def near(b, g):
+        gx0, gy0, gx1, gy1 = int((b[0] - g) // cs), int((b[1] - g) // cs), int((b[2] + g) // cs), int((b[3] + g) // cs)
+        if (gx1 - gx0 + 1) * (gy1 - gy0 + 1) > len(grid):
+            cells = [v for k, v in grid.items() if gx0 <= k[0] <= gx1 and gy0 <= k[1] <= gy1]
+        else:
+            cells = [grid.get((gx, gy), ()) for gx in range(gx0, gx1 + 1) for gy in range(gy0, gy1 + 1)]
+        seen = set()
+        for c in [wide] + cells:
+            for i in c:
+                if i not in seen:
+                    if len(seen) >= LH_NEAR:   # a pile of strokes written over each other: the first ones are enough
+                        return
+                    seen.add(i)
+                    yield i
+
+    def holds(a, b):   # box a holds box b (b inside a)
+        return a[0] <= b[0] and a[1] <= b[1] and b[2] <= a[2] and b[3] <= a[3]
+
+    shape: Dict[int, bool] = {}
+
+    def holder(i):   # its box holds a stroke at most half its size: a circle or box drawn around a label
+        if i not in shape:
+            if len(shape) >= 4 * LH_SAMPLE:   # a pile of strokes: no more look-ups (time)
+                return False
+            shape[i] = any(j != i and ext[j] <= 0.5 * ext[i] and holds(bs[i], bs[j]) for j in near(bs[i], 0))
+        return shape[i]
+    letters = [i for i in sample if not holder(i)]
+    if not letters:
+        return None
+    m = sorted(ext[i] for i in letters)[len(letters) // 2]
+    letters = [i for i in letters if ext[i] <= 3 * m]   # an edge or a long line is not a letter
+    g = 0.3 * sorted(ext[i] for i in letters)[len(letters) // 2]
+    hs = []
+    for i in letters:
+        a = bs[i]
+        y0, y1 = a[1], a[3]
+        for j in near(a, g):
+            b = bs[j]
+            if (a[0] - g <= b[2] and b[0] - g <= a[2] and a[1] - g <= b[3] and b[1] - g <= a[3] and ext[j] <= 3 * m
+                    and not (ext[j] >= 2 * ext[i] and (holds(b, a) or holder(j)))):
+                y0, y1 = min(y0, b[1]), max(y1, b[3])
+        hs.append(y1 - y0)
+    hs.sort()
+    h = hs[len(hs) * 2 // 3]
+    return h if h > 4 else None

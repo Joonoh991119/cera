@@ -14,7 +14,8 @@ Names are collected on the first screen (cookie `wb_user`). If a front proxy dec
 Host allow-list: only 127.0.0.1:PORT, localhost:PORT and [::1]:PORT are accepted (anything else gets 421, to block DNS rebinding).
 To accept other names, use `--allow-host board.example.com` (treated as https) or `--allow-host http://localhost:5173` (vite dev proxy).
 
-Sync rule (same as Excalidraw): per element, the higher version wins; on a tie, the lower versionNonce wins.
+Sync rule: per element the higher version wins, ties go to the lower versionNonce — the rule the Excalidraw editor in each browser also
+applies, so server and tabs agree.
 Deleted elements are kept with isDeleted so they disappear on other people's screens too. Undo only reverts your own actions on your own screen.
 """
 from __future__ import annotations
@@ -67,6 +68,7 @@ def T(ko, en):
 
 
 security = _sibling("security")
+zkeys = _sibling("zkeys")   # loaded here, not on first use: two request threads loading it at once would see a half-made module
 HostRule, HostAllow, Auth, Req = security.HostRule, security.HostAllow, security.Auth, security.Req
 CF_EDGE_HEADERS = ("Cf-Connecting-IP", "Cf-Ray")   # headers Cloudflare's edge always adds; if present, the request came through the tunnel
 HSTS = "max-age=15552000"   # 6 months. includeSubDomains and preload are left out (they could break other names on the user's domain)
@@ -124,6 +126,95 @@ JOB_KEEP_COUNT = 16      # ... but at most this many finished jobs per board
 JOB_KEEP_BYTES = 24 * 1024 * 1024   # ... and at most this many result bytes per board (oldest dropped first)
 JOB_ID = re.compile(r"^[a-f0-9]{12}$")
 SEL_KEEP = 60.0          # how long the last non-empty selection of each connection is remembered (board_selection)
+# 'Ask the AI' requests (WP-5, B1 · B8): board meta, not elements, so they never mix with export, undo, dragging or erasing
+REQ_KINDS = ("auto", "text", "math", "diagram", "graph", "tidy")
+REQ_HUMAN = {"cancelled": ("open", "working"), "done": ("proposed", "failed", "declined", "interrupted")}   # status a person may set -> from which
+REQ_AGENT = {"working": ("open", "working", "interrupted"), "proposed": ("open", "working", "interrupted"),
+             "failed": ("open", "working", "interrupted"), "declined": ("open", "working", "interrupted")}   # status an agent token may set -> from which
+# (from proposed only with withdraw: pid - the agent takes its card back while nobody chose or changed it, then working or failed - WP-6 r6)
+REQ_LIVE = ("open", "working", "proposed", "failed", "declined", "interrupted")   # shown as a chip until a person closes it (done / cancelled)
+REQ_META = ("requests", "request_n")   # meta keys that never leave the server as meta (requests go out only through req_public)
+REQ_NOTE_MAX = 200       # characters of a request note / agent reply (longer -> 400)
+REQ_MAX_OPEN = 20        # open + working requests per board (21st -> 429). proposed ones wait on people (their card closes them), so they do not count
+REQ_GAP = 3.0            # one new request per connection per this many seconds (429)
+REQ_TARGETS_MAX = 500
+REQ_KEEP = 86400.0       # requests are kept 24 h ...
+REQ_KEEP_COUNT = 50      # ... and at most this many per board (finished ones dropped first)
+REQ_GONE_S = 60.0        # working, but the agent that took it has had no presence for this long -> interrupted
+REQ_ID = re.compile(r"^[a-f0-9]{10}$")
+PID_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")   # = the card route; the anchor id prop-<pid> stays within 64
+# Proposal cards (WP-6, B2): the agent's result sits beside the originals with a locked dashed 'anchor' rectangle (id prop-<pid>) whose
+# customData.cera.proposal = {pid, rid, sources, results, status, home, src_box, deleted, ...}. People press apply / revert / keep / dismiss;
+# the server does it under the board lock (from_status must match, so two presses at once never both win) and broadcasts to everyone.
+PROP_PREFIX = "prop-"
+PROP_ACTIONS = {"apply": ("proposed",), "revert": ("applied",), "keep": ("proposed", "applied"), "dismiss": ("proposed",)}
+PROP_IDS_MAX = 20000     # sources / results ids the server acts on per proposal
+
+
+def result_fp(e, typeset=None):
+    """agentkit.result_fp: what a person can change on a proposal's result element (place, text, turn; a formula's LaTeX, size, colour and flip; an arrow's ends)."""
+    def r(v, nd=1):
+        try:   # an integer too large for a float (a person can post one) is no number here
+            return round(float(v), nd) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
+        except OverflowError:
+            return None
+    if e.get("type") == "arrow":
+        ends = [(e.get(k) or {}).get("elementId") if isinstance(e.get(k), dict) else None for k in ("startBinding", "endBinding")]
+        if any(isinstance(i, str) and i in (typeset or ()) for i in ends):   # the typeset moves arrows bound to a formula: only what it joins
+            return json.dumps(["a"] + ends, ensure_ascii=False)
+        return json.dumps(["v", e.get("version")], ensure_ascii=False)
+    if is_typeset(e):   # a formula: the tab's typeset changes width, height, file and version later - where it is, its turn and what the math
+        cd = e.get("customData") if isinstance(e.get("customData"), dict) else {}   # dialog sets (LaTeX, size, colour; the typeset keeps those)
+        sc = e.get("scale") if isinstance(e.get("scale"), list) and len(e.get("scale")) == 2 else [1, 1]   # a flip; absent means not flipped
+        return json.dumps([r(e.get("x")), r(e.get("y")), cd.get("latex") if isinstance(cd.get("latex"), str) else None, r(e.get("angle") or 0, 3),
+                           r(cd.get("size")), cd.get("color") if isinstance(cd.get("color"), str) else None, [r(sc[0]), r(sc[1])]], ensure_ascii=False)
+    return json.dumps(["v", e.get("version")], ensure_ascii=False)   # anything else: any change (size too) is a person's
+
+
+def is_typeset(e) -> bool:
+    """A result a tab typesets after it is placed (a formula image): its version is not the agent's to keep."""
+    cd = e.get("customData") if isinstance(e.get("customData"), dict) else {}
+    return e.get("type") == "image" and isinstance(cd.get("latex"), str)
+
+
+def proposal_of(e):
+    """The proposal record of an anchor element, or None."""
+    cd = e.get("customData") if isinstance(e, dict) else None
+    c = cd.get("cera") if isinstance(cd, dict) else None
+    p = c.get("proposal") if isinstance(c, dict) else None
+    return p if isinstance(p, dict) and isinstance(p.get("pid"), str) else None
+
+
+def _ids(v):
+    return [i for i in v[:PROP_IDS_MAX] if isinstance(i, str) and 0 < len(i) <= 64] if isinstance(v, list) else []
+
+
+_CTRL = re.compile(r"[\x00-\x1f\x7f-\x9f​-‏ -‮⁦-⁩﻿]")
+
+
+def clean_note(v):
+    """Request note / agent reply: a str of at most REQ_NOTE_MAX characters; control and bidi characters become spaces. -> str, or None if not acceptable."""
+    if v is None:
+        return ""
+    if not isinstance(v, str) or len(v) > REQ_NOTE_MAX:
+        return None
+    return re.sub(r" {2,}", " ", _CTRL.sub(" ", v)).strip()
+
+
+def element_box(e):
+    """Scene box (x1, y1, x2, y2) of one element, ignoring rotation. Lines and strokes use their points. None if it has no usable numbers."""
+    try:
+        x, y = float(e.get("x") or 0), float(e.get("y") or 0)
+        pts = e.get("points")
+        if isinstance(pts, list) and pts and all(isinstance(p, (list, tuple)) and len(p) >= 2 for p in pts):
+            xs, ys = [float(p[0]) for p in pts], [float(p[1]) for p in pts]
+            box = (x + min(xs), y + min(ys), x + max(xs), y + max(ys))
+        else:
+            w, h = float(e.get("width") or 0), float(e.get("height") or 0)
+            box = (min(x, x + w), min(y, y + h), max(x, x + w), max(y, y + h))
+    except (TypeError, ValueError):
+        return None
+    return box if all(math.isfinite(n) and abs(n) <= VIEW_LIMIT for n in box) else None
 VIEW_LIMIT = 1e7   # scene-coordinate limit; a view range larger than this is treated as a bad value
 
 
@@ -260,7 +351,8 @@ class WSConn:
 
 
 def wins(new, old):
-    """Excalidraw rule: the higher version wins; on a tie, the lower versionNonce."""
+    """Does `new` replace `old`? Higher version wins; on a tie the lower versionNonce. Every tab merges with this same rule, so the server
+    must too, or a tab and the server would settle on different copies of one element."""
     if old is None:
         return True
     try:
@@ -290,6 +382,10 @@ class Board:
         self._pdirty = set()    # connections that changed or left since the last broadcast; sent to clients that receive only changes (pd=1)
         self.jobs = {}          # jid -> job dict (tab render queue; memory only, never saved)
         self.last_sel = {}      # client -> {client, user, ids, at}: last non-empty selection of a person, for SEL_KEEP s
+        self.agent_seen = {}    # agent client -> last presence time (requests: a working request whose agent is gone becomes interrupted)
+        self.req_last = {}      # client -> time of its last new request (REQ_GAP)
+        self.loaded_at = time.time()   # after a restart, a working request gets REQ_GONE_S from now before it counts as interrupted
+        self.on_requests = None        # called (outside the lock) after requests change: the store rewrites pending.json
         self.meta, self.elements = {}, {}
         p = root / "board.json"
         if p.is_file():
@@ -297,6 +393,12 @@ class Board:
             self.meta = d.get("meta", {})
             self.elements = {e["id"]: e for e in d.get("elements", []) if isinstance(e, dict) and e.get("id")}
         self.dirty = False
+        top = ...
+        for i, e in list(self.elements.items()):   # a board saved before keys were given on the way in (see merge)
+            if not zkeys.is_valid_key(e.get("index")):
+                top = zkeys.keys_after(self.top_key() if top is ... else top, 1)[0]
+                self.elements[i] = dict(e, index=top)
+                self.dirty = True
         self.saved_seq = 0      # last event number written to disk; reported as 'saved', separately from ack (received)
         self.save_lock = threading.Lock()
 
@@ -336,15 +438,41 @@ class Board:
                     return
             self._announce_saved(upto)
 
+    def stacked(self):
+        """Every element, bottom to top (call under the lock). `self.elements` keeps arrival order, and a person who moves something in
+        front or behind changes only its key; a tab that loads the list would take the list order for the stacking order and re-key
+        whatever disagrees — that tab alone would fall back to the old order. So a whole board always leaves the server in key order."""
+        return zkeys.stack_order(self.elements.values())
+
+    def top_key(self):
+        """The largest stacking key on the board, None if no element has one (call under the lock)."""
+        keys = [e.get("index") for e in self.elements.values()]
+        return max((k for k in keys if zkeys.is_valid_key(k)), default=None)
+
     def merge(self, elements, client):
-        took = []
+        """Take the elements that win over what the board has, and broadcast them.
+        Every stored element has a stacking key. Tabs always send one; something written straight to the API may not. Left without a key, an
+        open tab and a tab that loads the board later would each make up their own place for it (and neither tells the server), so it gets
+        one here before anyone sees it: the key it had, if this is a new version of an element on the board, otherwise the next key above
+        everything — new things land on top. The version is not touched."""
+        took, top = [], ...
         with self.lock:
             for e in elements[:MAX_ELEMENTS_PER_POST]:
                 if not isinstance(e, dict) or not isinstance(e.get("id"), str) or len(e["id"]) > 64:
                     continue
-                if wins(e, self.elements.get(e["id"])):
-                    self.elements[e["id"]] = e
-                    took.append(e)
+                old = self.elements.get(e["id"])
+                if not wins(e, old):
+                    continue
+                if not zkeys.is_valid_key(e.get("index")):
+                    if old is not None and zkeys.is_valid_key(old.get("index")):
+                        key = old["index"]
+                    else:
+                        key = top = zkeys.keys_after(self.top_key() if top is ... else top, 1)[0]
+                    e = dict(e, index=key)
+                elif top is not ... and e["index"] > top:
+                    top = e["index"]
+                self.elements[e["id"]] = e
+                took.append(e)
             if took:
                 self.dirty = True
                 self.meta["updated_at"] = now()
@@ -474,6 +602,7 @@ class Board:
                 p["summon"], p["_s"] = summon, last
             if agent:
                 p["agent"] = True
+                self.agent_seen[client] = time.time()
             elif isinstance(data.get("selected"), dict):
                 ids = [k for k, v in data["selected"].items() if v and isinstance(k, str) and 0 < len(k) <= 64][:500]
                 if ids:
@@ -551,6 +680,446 @@ class Board:
     def _sweep_sel(self, t):
         for k in [k for k, v in self.last_sel.items() if t - v["at"] > SEL_KEEP]:
             self.last_sel.pop(k, None)
+
+    # ---------- 'Ask the AI' requests (WP-5) ----------
+    # Kept in meta["requests"] (saved with the board, survives a restart). The list and its dicts are never changed in place - each change
+    # stores a new list - because save() serializes a shallow copy of meta outside the lock.
+    def _reqs(self):
+        r = self.meta.get("requests")
+        return r if isinstance(r, list) else []
+
+    def meta_public(self):
+        """meta for answers and the meta event: without the requests (they carry private fields and can be large)."""
+        with self.lock:
+            return {k: v for k, v in self.meta.items() if k not in REQ_META}
+
+    @staticmethod
+    def req_public(r):
+        return {k: v for k, v in r.items() if not k.startswith("_")}
+
+    def requests(self, all_=False):
+        with self.lock:
+            changed = self._sweep_requests(time.time())
+            out = [self.req_public(r) for r in self._reqs() if all_ or r.get("status") in REQ_LIVE]
+        if changed:
+            self._requests_changed()
+        return out
+
+    def _requests_changed(self):
+        cb = self.on_requests
+        if cb is not None:
+            try:
+                cb()
+            except Exception as e:   # noqa: BLE001 — the hook file is best effort, never a reason to fail a request
+                print("pending.json:", type(e).__name__, e, file=sys.stderr)
+
+    def _page_of(self, box):
+        cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+        for e in self.elements.values():
+            cd = e.get("customData") if isinstance(e, dict) else None
+            if e.get("type") != "frame" or e.get("isDeleted") or not isinstance(cd, dict) or not isinstance(cd.get("tbPage"), (int, float)):
+                continue
+            fb = element_box(e)
+            if fb and fb[0] <= cx <= fb[2] and fb[1] <= cy <= fb[3]:
+                k = float(cd["tbPage"])
+                return int(k) if k.is_integer() else k
+        return None
+
+    def request_create(self, by, client, kind, note, ids):
+        """A person's new request on the elements `ids` (only live ones are kept, with their current version). -> (status, body)"""
+        t = time.time()
+        with self.lock:
+            changed = self._sweep_requests(t)
+            code, body = self._request_new(t, by, client, kind, note, ids)
+        if changed or code == 201:
+            self._requests_changed()
+        return code, body
+
+    def _request_new(self, t, by, client, kind, note, ids):
+        if t - self.req_last.get(client, 0.0) < REQ_GAP:
+            return 429, {"error": T("요청은 3초에 하나씩", "one request every 3 seconds"),
+                         "retry_ms": int((REQ_GAP - (t - self.req_last[client])) * 1000) + 20}
+        if sum(1 for r in self._reqs() if r.get("status") in ("open", "working")) >= REQ_MAX_OPEN:
+            return 429, {"error": T(f"열린 요청이 많다(최대 {REQ_MAX_OPEN}) — 끝난 것을 닫아 주세요",
+                                    f"too many open requests (max {REQ_MAX_OPEN}) - close finished ones")}
+        targets, boxes, seen = [], [], set()
+        for i in ids:
+            e = self.elements.get(i)
+            if i in seen or not isinstance(e, dict) or e.get("isDeleted"):
+                continue
+            seen.add(i)
+            try:
+                v = int(e.get("version") or 0)
+            except (TypeError, ValueError):
+                v = 0
+            targets.append({"id": i, "v": v})
+            bx = element_box(e)
+            if bx:
+                boxes.append(bx)
+        if not targets or not boxes:
+            return 400, {"error": T("고른 것이 보드에 없다", "the selected elements are not on the board")}
+        box = (min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes))
+        n = int(self.meta.get("request_n") or 0) + 1
+        ms = int(t * 1000)
+        r = {"rid": secrets.token_hex(5), "n": n, "by": by, "kind": kind, "note": note, "targets": targets,
+             "bbox": {"x": round(box[0], 1), "y": round(box[1], 1), "w": round(box[2] - box[0], 1), "h": round(box[3] - box[1], 1)},
+             "page": self._page_of(box), "status": "open", "agent": None, "reply": "", "pid": None, "created": ms, "updated": ms,
+             "_by_client": client}
+        self.meta["requests"] = self._reqs() + [r]
+        self.meta["request_n"] = n
+        self.dirty = True
+        self.req_last = {k: v for k, v in self.req_last.items() if t - v < REQ_GAP}
+        self.req_last[client] = t
+        self.publish("request", self.req_public(r))
+        return 201, self.req_public(r)
+
+    def request_update(self, rid, status, by, client, agent, reply=None, pid=None, withdraw=None):
+        """Status change: a person (cancelled · done) or an agent token (working · proposed · failed · declined), each only from the states in
+        REQ_HUMAN / REQ_AGENT. A request another agent is still working on gets 409. -> (status, body)"""
+        t = time.time()
+        with self.lock:
+            swept = self._sweep_requests(t)
+            lst = self._reqs()
+            i = next((k for k, r in enumerate(lst) if r.get("rid") == rid), None)
+            if i is None:
+                code, body = 404, {"error": "no request"}
+            else:
+                r = lst[i]
+                rule = REQ_AGENT if agent else REQ_HUMAN
+                other = r.get("_agent_client")
+                took = None
+                if withdraw is not None:   # an explicit withdraw: that request's own card, untouched, nobody chose yet
+                    if not agent or r.get("status") != "proposed" or status not in ("working", "failed"):
+                        code, body = 409, {"error": T("withdraw 는 proposed 요청을 working · failed 로 바꿀 때만", "withdraw only takes a proposed request to working or failed"),
+                                           "status": r.get("status")}
+                    else:
+                        code, err = self._withdrawable(withdraw, rid)
+                        if code == 200:
+                            code, d = self.proposal_act(withdraw, "dismiss", "proposed", by, keep_request=True)
+                            err = d.get("error")
+                            took = {"pid": withdraw, "elements": len(d.get("applied") or [])}
+                        body = {"error": err, "status": r.get("status")}
+                        if code == 200:
+                            r = dict(r, status=status, pid=None)   # the card is gone: the request is back with the agent
+                elif r.get("status") not in rule[status]:
+                    code, body = 409, {"error": T(f"지금 상태({r.get('status')})에서는 {status} 로 못 바꾼다", f"cannot go from {r.get('status')} to {status}"),
+                                       "status": r.get("status")}
+                elif agent and r.get("status") == "working" and other and other != client and \
+                        t - max(self.agent_seen.get(other, 0.0), self.loaded_at, (r.get("updated") or 0) / 1000) < REQ_GONE_S:   # same grace as _sweep_requests
+                    code, body = 409, {"error": T(f"{r.get('agent')} 가 작업 중", f"{r.get('agent')} is working on it"), "status": "working"}
+                else:
+                    code = 200
+                if code == 200:
+                    new = dict(r, status=status, updated=int(t * 1000))
+                    seen = r.get("_seen") if isinstance(r.get("_seen"), dict) else None
+                    if agent:
+                        new["agent"], new["_agent_client"] = by, client
+                        self.agent_seen[client] = t
+                    if status == "working" and seen is None:   # what was on the area when an agent first took it: a later session counts from here
+                        seen = self._req_seen(r)
+                        if seen is not None:
+                            new["_seen"] = seen
+                        seen = None
+                    if reply is not None:
+                        new["reply"] = reply
+                    if pid is not None:
+                        new["pid"] = pid
+                    self.meta["requests"] = lst[:i] + [new] + lst[i + 1:]
+                    self.dirty = True
+                    self.publish("request", self.req_public(new))
+                    code, body, swept = 200, self.req_public(new), True
+                    if status == "working" and seen is not None:   # only to the agent that takes it, never published
+                        body["seen"] = seen
+                    if took:
+                        body["withdrawn"] = took
+        if swept:
+            self._requests_changed()
+        return code, body
+
+    def _withdrawable(self, pid, rid):
+        """Under the lock: may an agent take proposal pid back? It must be on the board, belong to request rid (None: a chat proposal), still wait
+        for a person, and its result must be as placed (the anchor's fp; a person's moves, text edits, deletions or added labels say no).
+        -> (200, None) or (409, why)"""
+        a = self.elements.get(PROP_PREFIX + pid) if isinstance(pid, str) and PID_RE.match(pid) else None
+        p = proposal_of(a)
+        if p is None or a.get("isDeleted") or p.get("pid") != pid:
+            return 409, T("그 제안이 보드에 없다", "that proposal is not on the board")
+        if p.get("rid") != rid:
+            return 409, T("그 pid 는 이 요청의 제안이 아니다", "that pid is not this request's proposal")
+        if p.get("status") != "proposed":
+            return 409, T("사람이 이미 제안을 골랐다 — 거두지 않았다", "a person already chose on the proposal - not withdrawn")
+        fp = p.get("fp")
+        res = _ids(p.get("results"))
+        ts = {i for i in res if isinstance(self.elements.get(i), dict) and is_typeset(self.elements[i])}
+        touched = not isinstance(fp, dict) or any(
+            i not in fp or not isinstance(self.elements.get(i), dict) or self.elements[i].get("isDeleted") or result_fp(self.elements[i], ts) != fp[i]
+            for i in res)
+        have = set(res)
+        if not touched and any(isinstance(e, dict) and not e.get("isDeleted") and isinstance(e.get("containerId"), str) and e["containerId"] in have
+                               and e.get("id") not in have for e in self.elements.values()):
+            touched = True   # a label a person put on a result
+        if touched:
+            return 409, T("사람이 결과를 고쳤다 — 거두지 않았다", "a person changed the result - not withdrawn")
+        return 200, None
+
+    def proposal_withdraw(self, pid, by):
+        """An agent takes back a chat proposal (no request) it placed: POST /proposals/<pid> {action: withdraw}. A request's card goes through
+        the request (withdraw: pid) instead, so its chip follows. -> (status, body)"""
+        with self.lock:
+            a = self.elements.get(PROP_PREFIX + pid)
+            p = proposal_of(a)
+            rid = p.get("rid") if p else None
+            if isinstance(rid, str):
+                lst = self._reqs()
+                r = next((x for x in lst if x.get("rid") == rid), None)
+                if r is not None and r.get("status") == "proposed" and r.get("pid") == pid:
+                    return 409, {"error": T(f"요청에 놓인 카드다 — board_request_update {{rid:\"{rid}\", status:\"working\", withdraw:\"{pid}\"}} 로 거둔다",
+                                            f"this card belongs to a request - withdraw it with board_request_update {{rid:\"{rid}\", status:\"working\", withdraw:\"{pid}\"}}")}
+            code, err = self._withdrawable(pid, rid)
+            if code != 200:
+                return code, {"error": err}
+            code, d = self.proposal_act(pid, "dismiss", "proposed", by, keep_request=True)
+            if code == 200:
+                d = dict(d, withdrawn={"pid": pid, "elements": len(d.get("applied") or [])})
+            return code, d
+
+    def _req_seen(self, r):
+        """Under the lock: {id: version} of request r's targets plus the live elements centred in its box (anchors left out), or None if huge."""
+        try:
+            b = r["bbox"]
+            x0, y0, x1, y1 = float(b["x"]), float(b["y"]), float(b["x"]) + float(b["w"]), float(b["y"]) + float(b["h"])
+        except (TypeError, KeyError, ValueError):
+            return None
+        tids = {t.get("id") for t in r.get("targets") or [] if isinstance(t, dict) and isinstance(t.get("id"), str)}
+        out = {}
+        for i, e in self.elements.items():
+            if not isinstance(e, dict) or e.get("isDeleted") or proposal_of(e):
+                continue
+            bx = element_box(e)
+            if i in tids or (bx and x0 <= (bx[0] + bx[2]) / 2 <= x1 and y0 <= (bx[1] + bx[3]) / 2 <= y1):
+                out[i] = e.get("version")
+        return out if len(out) <= 20000 else None
+
+    def sweep_requests(self):
+        with self.lock:
+            changed = self._sweep_requests(time.time())
+        if changed:
+            self._requests_changed()
+
+    def _sweep_requests(self, t):
+        """Under the lock: working requests whose agent has been gone REQ_GONE_S become interrupted; requests older than REQ_KEEP are dropped and at
+        most REQ_KEEP_COUNT are kept (finished ones first). -> True if anything changed."""
+        lst, changed, out = self._reqs(), False, []
+        for r in lst:
+            if not isinstance(r, dict) or not isinstance(r.get("rid"), str):
+                changed = True
+                continue
+            if t * 1000 - (r.get("created") or 0) > REQ_KEEP * 1000:
+                changed = True
+                continue
+            if r.get("status") == "working":
+                last = max(self.agent_seen.get(r.get("_agent_client"), 0.0), self.loaded_at, (r.get("updated") or 0) / 1000)
+                if t - last > REQ_GONE_S:
+                    r = dict(r, status="interrupted", updated=int(t * 1000),
+                             reply=T("에이전트 연결이 끊겼다", "the agent disconnected"))
+                    self.publish("request", self.req_public(r))
+                    changed = True
+            out.append(r)
+        if len(out) > REQ_KEEP_COUNT:
+            done = sorted((r for r in out if r.get("status") not in REQ_LIVE), key=lambda r: r.get("updated") or 0)
+            drop = {id(r) for r in done[:len(out) - REQ_KEEP_COUNT]}
+            out = [r for r in out if id(r) not in drop]
+            if len(out) > REQ_KEEP_COUNT:
+                out = sorted(out, key=lambda r: r.get("created") or 0)[-REQ_KEEP_COUNT:]
+            changed = True
+        if changed:
+            self.meta["requests"] = out
+            self.dirty = True
+        for k in [k for k, v in self.agent_seen.items() if t - v > 2 * REQ_GONE_S]:
+            self.agent_seen.pop(k, None)
+        return changed
+
+    # ---------- proposal cards (WP-6) ----------
+    def proposal_act(self, pid, action, from_status, by, keep_request=False):
+        """A person's apply · revert · keep · dismiss on proposal pid, all under the lock. from_status must be the card's status right now
+        (proposed · applied), otherwise 409 - so of two people pressing at once exactly one wins, and the originals and the result are never
+        both deleted (dismiss only from proposed, apply only while some result is alive, revert brings the originals back first).
+        Labels inside originals / results go with them; arrows from outside bound to a result follow it, arrows bound to an original let go
+        on apply and are bound again on revert. Every change goes out to everyone (the presser too) as a server change: it is not in anyone's
+        undo history. -> (status, body)"""
+        t = time.time()
+        req_changed = False
+        with self.lock:
+            a = self.elements.get(PROP_PREFIX + pid)
+            p = proposal_of(a)
+            if p is None or p.get("pid") != pid:
+                return 404, {"error": T("제안이 없다", "no such proposal")}
+            cur = "gone" if a.get("isDeleted") else str(p.get("status") or "proposed")
+            if cur != from_status or cur not in PROP_ACTIONS[action]:
+                return 409, {"error": T("그사이 다른 사람이 먼저 눌렀다", "someone else acted on it first"), "status": cur}
+            out = {}
+
+            def bump(e, **sets):
+                n = dict(out.get(e["id"]) or e, **sets)
+                if e["id"] not in out:
+                    try:
+                        n["version"] = int(e.get("version") or 0) + 1
+                    except (TypeError, ValueError):
+                        n["version"] = 1
+                    n["versionNonce"] = secrets.randbelow(2 ** 31)
+                    n["updated"] = int(t * 1000)
+                out[e["id"]] = n
+                return n
+
+            alive = [e for e in self.elements.values() if isinstance(e, dict) and not e.get("isDeleted")]
+
+            def with_labels(ids):   # ids plus the live text bound inside them (labels people added later too)
+                ids = [i for i in ids if isinstance(self.elements.get(i), dict) and not self.elements[i].get("isDeleted")]
+                have = set(ids)
+                return [self.elements[i] for i in ids] + [e for e in alive if isinstance(e.get("containerId"), str) and e["containerId"] in have
+                                                          and e["id"] not in have]
+
+            def bound_to(e, k, ids):   # arrow e's end k is bound to one of ids (odd records an edit connection posted are skipped)
+                b_ = e.get(k)
+                return isinstance(b_, dict) and isinstance(b_.get("elementId"), str) and b_["elementId"] in ids
+
+            def num(v):
+                return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
+
+            def moved(e, dx, dy):
+                x, y = num(e.get("x")), num(e.get("y"))
+                return {"x": x + dx, "y": y + dy} if x is not None and y is not None else {}
+
+            def union(els):
+                bs = [b for b in (element_box(e) for e in els) if b]
+                return (min(b[0] for b in bs), min(b[1] for b in bs), max(b[2] for b in bs), max(b[3] for b in bs)) if bs else None
+
+            def follow(ids, dx, dy):   # outside arrows bound to the moved elements: move the bound end(s) with them
+                for e in alive:
+                    if e.get("type") != "arrow" or e["id"] in ids or not (dx or dy):
+                        continue
+                    pts = e.get("points")
+                    ends = [bound_to(e, k, ids) for k in ("startBinding", "endBinding")]
+                    if not any(ends) or not isinstance(pts, list) or len(pts) < 2 or num(e.get("x")) is None or num(e.get("y")) is None or \
+                            not all(isinstance(q, (list, tuple)) and len(q) >= 2 and num(q[0]) is not None and num(q[1]) is not None for q in pts):
+                        continue
+                    if all(ends):
+                        bump(e, **moved(e, dx, dy))
+                        continue
+                    abs_ = [[e["x"] + q[0], e["y"] + q[1]] for q in pts]
+                    k = 0 if ends[0] else -1
+                    abs_[k] = [abs_[k][0] + dx, abs_[k][1] + dy]
+                    x0, y0 = abs_[0]
+                    bump(e, x=x0, y=y0, points=[[q[0] - x0, q[1] - y0] for q in abs_])
+
+            results = with_labels([i for i in _ids(p.get("results")) if i != a["id"]])
+            rids = {e["id"] for e in results}
+            np = dict(p)
+            if action == "apply":
+                if not results:
+                    return 409, {"error": T("제안 결과가 모두 지워져서 바꿀 수 없다", "every result of the proposal was deleted - nothing to put in"),
+                                 "status": cur}
+                # a page frame picked with the drawings is not an original: the page stays, the results join it (revert lets them go)
+                src = [e for e in with_labels(_ids(p.get("sources"))) if e["id"] not in rids and e.get("type") not in ("frame", "magicframe")]
+                if not src:   # e.g. another proposal on the same originals already replaced them: '원본 ↺' would have nothing to bring back
+                    return 409, {"error": T("원본이 이미 보드에 없어서 바꿀 수 없다", "the originals are no longer on the board - nothing to replace"),
+                                 "status": cur}
+                sids = {e["id"] for e in src}
+                pages = {e.get("frameId") for e in src}
+                page = pages.pop() if len(pages) == 1 else None
+                fr = self.elements.get(page) if isinstance(page, str) else None
+                page = page if isinstance(fr, dict) and not fr.get("isDeleted") and fr.get("type") in ("frame", "magicframe") else None
+                sb = union(src)
+                if sb is None:
+                    b0 = p.get("src_box")
+                    sb = tuple(num(v) for v in b0) if isinstance(b0, list) and len(b0) == 4 and all(num(v) is not None for v in b0) else None
+                rb = union(results) or element_box(a)
+                dx, dy = (sb[0] - rb[0], sb[1] - rb[1]) if sb and rb else (0.0, 0.0)
+                unbound = []
+                for e in alive:   # arrows from outside bound to an original: let go now, bind again on revert
+                    if e.get("type") == "arrow" and e["id"] not in sids and e["id"] not in rids:
+                        for k in ("startBinding", "endBinding"):
+                            if bound_to(e, k, sids):
+                                unbound.append([e["id"], k, e[k]])
+                                bump(e, **{k: None})
+                framed = [[e["id"], e.get("frameId") if isinstance(e.get("frameId"), str) else None] for e in results
+                          if page and e.get("frameId") != page]
+                np.update(status="applied", deleted=[e["id"] for e in src], unbound=unbound, framed=framed, by_act=by)
+                bump(a, **moved(a, dx, dy), customData=self._prop_custom(a, np))   # the anchor first: its record must never be cut off
+                for e in src:
+                    bump(e, isDeleted=True)
+                for e in results:
+                    bump(e, **moved(e, dx, dy), **({"frameId": page} if page else {}))
+                follow(rids, dx, dy)
+                new_status = "applied"
+            elif action == "revert":
+                home, ax, ay = p.get("home"), num(a.get("x")), num(a.get("y"))
+                ok = isinstance(home, list) and len(home) == 2 and all(num(v) is not None for v in home) and ax is not None and ay is not None
+                dx, dy = (home[0] - ax, home[1] - ay) if ok else (0.0, 0.0)
+                np.update(status="proposed", deleted=[], unbound=[], framed=[], by_act=by)
+                bump(a, **moved(a, dx, dy), customData=self._prop_custom(a, np))
+                for i in _ids(p.get("deleted")):
+                    e = self.elements.get(i)
+                    if isinstance(e, dict) and e.get("isDeleted"):
+                        bump(e, isDeleted=False)
+                back = {u[0]: u[1] for u in p.get("framed") if isinstance(u, list) and len(u) == 2 and isinstance(u[0], str)} if isinstance(p.get("framed"), list) else {}
+                for e in results:
+                    bump(e, **moved(e, dx, dy), **({"frameId": back[e["id"]]} if e["id"] in back else {}))
+                follow(rids, dx, dy)
+                for u in p.get("unbound") if isinstance(p.get("unbound"), list) else []:
+                    e = self.elements.get(u[0]) if isinstance(u, list) and len(u) == 3 and isinstance(u[0], str) else None
+                    if isinstance(e, dict) and not e.get("isDeleted") and u[1] in ("startBinding", "endBinding") and isinstance(u[2], dict) and \
+                            not (out.get(e["id"]) or e).get(u[1]):
+                        bump(e, **{u[1]: u[2]})
+                new_status = "proposed"
+            elif action == "keep":
+                bump(a, isDeleted=True)
+                new_status = "gone"
+            else:   # dismiss
+                bump(a, isDeleted=True)
+                for e in results:
+                    bump(e, isDeleted=True)
+                for e in alive:   # outside arrows bound to a result let go (they would point at a deleted id)
+                    if e.get("type") == "arrow" and e["id"] not in rids:
+                        sets = {k: None for k in ("startBinding", "endBinding") if bound_to(e, k, rids)}
+                        if sets:
+                            bump(e, **sets)
+                new_status = "gone"
+            lst_out = list(out.values())
+            took = []
+            for k in range(0, len(lst_out), MAX_ELEMENTS_PER_POST):   # merge takes MAX_ELEMENTS_PER_POST at a time; the lock is held throughout
+                took += self.merge(lst_out[k:k + MAX_ELEMENTS_PER_POST], "")   # client "" is nobody's: every screen gets it, the presser's too
+            rid = p.get("rid")
+            if isinstance(rid, str) and not keep_request:   # the request follows the card: apply · keep · dismiss close it, revert reopens it as proposed
+                lst = self._reqs()
+                i = next((k for k, r in enumerate(lst) if r.get("rid") == rid), None)
+                want = "proposed" if action == "revert" else "done"
+                if i is not None and lst[i].get("status") != want and (lst[i].get("status") in REQ_LIVE or action == "revert"):
+                    new = dict(lst[i], status=want, updated=int(t * 1000))
+                    self.meta["requests"] = lst[:i] + [new] + lst[i + 1:]
+                    self.dirty = True
+                    self.publish("request", self.req_public(new))
+                    req_changed = True
+            self.publish("proposal", {"pid": pid, "action": action, "from": cur, "by": by, "status": new_status,
+                                      "rid": rid if isinstance(rid, str) else None})
+            body = {"pid": pid, "status": new_status, "applied": [{"id": e["id"], "version": e["version"]} for e in took]}
+        if req_changed:
+            self._requests_changed()
+        return 200, body
+
+    @staticmethod
+    def _prop_custom(a, np):
+        cd = dict(a.get("customData") or {})
+        cd["cera"] = dict(cd.get("cera") or {}, proposal=np)
+        return cd
+
+    def pending_entries(self):
+        """Requests waiting for an agent (open · interrupted), for the UserPromptSubmit hook's pending.json."""
+        with self.lock:
+            title = self.meta.get("title") or ""
+            return [{"board": self.id, "title": title, "rid": r["rid"], "n": r.get("n"), "kind": r.get("kind"), "note": r.get("note") or "",
+                     "by": r.get("by"), "status": r.get("status"), "created": r.get("created")}
+                    for r in self._reqs() if r.get("status") in ("open", "interrupted")]
 
     # ---------- tab render queue ----------
     @staticmethod
@@ -831,6 +1400,10 @@ class Store:
         self.boards, self.lock = {}, threading.Lock()
         self.colors_path = data / "colors.json"
         self.colors = json.loads(self.colors_path.read_text(encoding="utf-8")) if self.colors_path.is_file() else {}
+        # $CERA_HOME/sites/<id>/pending.json (0600): requests waiting for an agent, read by `cera pending --hook` (WP-8) without the network.
+        # Only for the site layout (data dir named 'data'); a bare --data dir has no site.
+        self.pending_path = data.parent / "pending.json" if data.name == "data" else None
+        self.pending_lock = threading.Lock()
 
     def color_for(self, name):
         """A fixed color per person with no overlap: one palette color each, in order of first arrival. Two people never share a color."""
@@ -853,6 +1426,7 @@ class Store:
                 if not (root / "board.json").is_file():
                     return None
                 self.boards[bid] = Board(root, bid)
+                self.boards[bid].on_requests = self.write_pending
             return self.boards[bid]
 
     def create(self, title, user):
@@ -861,6 +1435,7 @@ class Store:
         b.meta = {"id": bid, "title": title[:80] or T("새 보드", "New board"), "created_by": user["name"], "created_at": now(), "updated_at": now()}
         b.dirty = True
         b.save()
+        b.on_requests = self.write_pending
         with self.lock:
             self.boards[bid] = b
         return b
@@ -880,7 +1455,7 @@ class Store:
             if b:
                 with b.lock:
                     n = sum(1 for e in b.elements.values() if not e.get("isDeleted"))
-                out.append({**b.meta, "elements": n, "online": len(b.presence_list())})
+                out.append({**b.meta_public(), "elements": n, "online": len(b.presence_list())})
         out.sort(key=lambda m: m.get("updated_at", ""), reverse=True)
         return out
 
@@ -891,6 +1466,30 @@ class Store:
             b.save()
             b.sweep_presence()
             b.sweep_jobs()
+            b.sweep_requests()
+
+    def write_pending(self):
+        """Rewrite pending.json from the loaded boards; entries of boards not loaded since a restart are kept from the old file."""
+        if self.pending_path is None:
+            return
+        with self.pending_lock:
+            with self.lock:
+                boards = dict(self.boards)
+            entries = []
+            for b in boards.values():
+                entries += b.pending_entries()
+            try:
+                old = json.loads(self.pending_path.read_text(encoding="utf-8")).get("requests") or []
+                entries += [r for r in old if isinstance(r, dict) and r.get("board") not in boards]
+            except (OSError, ValueError, AttributeError):
+                pass
+            body = json.dumps({"site": self.pending_path.parent.name, "updated": int(time.time() * 1000), "requests": entries}, ensure_ascii=False)
+            tmp = self.pending_path.with_name("pending.json.tmp")
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            os.fchmod(fd, 0o600)   # an older tmp file may have other bits
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(body)
+            os.replace(str(tmp), str(self.pending_path))
 
     def close_streams(self, predicate=None):
         """Close open WebSocket / SSE streams. Without a predicate, close all of them (on an invite-key change; waiting long-polls are woken too),
@@ -1331,10 +1930,10 @@ def make_handler(store: Store, dist: Path, trust_header: str | None, test_user: 
                 return self.send(404, {"error": "no board"})
             sub = m.group(2) or ""
             if sub == "":
-                with b.lock:
-                    els = list(b.elements.values())
+                with b.lock:   # ?order=arrival: the list as stored, for a reader that pages through it (a person reordering must not shift the pages)
+                    els = list(b.elements.values()) if q.get("order") == ["arrival"] else b.stacked()
                 files = sorted(p.name for p in (b.root / "files").glob("*")) if (b.root / "files").is_dir() else []
-                return self.send(200, {"meta": b.meta, "elements": els, "files": files, "seq": b.seq, "pver": b.pver, "epoch": EPOCH})
+                return self.send(200, {"meta": b.meta_public(), "elements": els, "files": files, "seq": b.seq, "pver": b.pver, "epoch": EPOCH})
             if sub == "/poll":
                 try:
                     since = int((q.get("since") or ["0"])[0])
@@ -1365,6 +1964,8 @@ def make_handler(store: Store, dist: Path, trust_header: str | None, test_user: 
                 return self.events(b, (q.get("client") or [""])[0][:40])
             if sub == "/selection":   # last selections of people (WP-3 board_selection); same data the presence list already shows everyone
                 return self.send(200, {"selections": b.selections()})
+            if sub == "/requests":   # 'Ask the AI' requests (WP-5): live ones, or every kept one with ?all=1. Everyone with the board may read them
+                return self.send(200, {"requests": b.requests(all_=(q.get("all") or [""])[0] == "1")})
             if sub == "/jobs":   # open tab-render jobs: for a person's edit tab that just opened the board
                 if role != "edit" or self.user().get("agent"):
                     return self.send(403, {"error": "edit tab only"})
@@ -1435,7 +2036,7 @@ def make_handler(store: Store, dist: Path, trust_header: str | None, test_user: 
                 old = b.sockets.get(client)
                 b.sockets[client] = conn
                 if epoch != EPOCH or since > b.seq or (b.log and since < b.log[0][0] - 1):
-                    first = {"t": "reset", "epoch": EPOCH, "seq": b.seq, "saved": b.saved_seq, "elements": list(b.elements.values())}   # included so the client does not have to come back for it
+                    first = {"t": "reset", "epoch": EPOCH, "seq": b.seq, "saved": b.saved_seq, "elements": b.stacked()}   # included so the client does not have to come back for it
                 else:
                     evs = [{"seq": n, "event": e, "data": d} for (n, frm, e, d) in b.log if n > since and frm != client]
                     first = {"t": "hello", "epoch": EPOCH, "seq": b.seq, "saved": b.saved_seq, "events": evs}
@@ -1551,9 +2152,15 @@ def make_handler(store: Store, dist: Path, trust_header: str | None, test_user: 
                 return self.send(400, {"error": "bad json or too large"})
             if path == "/api/whiteboard/boards":
                 b = store.create(str(data.get("title", "")).strip(), usr)
-                return self.send(201, b.meta)
+                return self.send(201, b.meta_public())
             if path == "/api/whiteboard/boards/import":   # import into a new board
                 return self.do_import(None, data, "new", usr, client=str(data.get("client", ""))[:40])
+            pm = re.match(r"^/api/whiteboard/boards/([a-z0-9]+)/proposals/([A-Za-z0-9_-]{1,40})$", path)   # = PID_RE
+            if pm:
+                return self.do_proposal(pm, data, usr)
+            rm = re.match(r"^/api/whiteboard/boards/([a-z0-9]+)/requests(?:/([A-Za-z0-9]{1,40}))?$", path)
+            if rm:
+                return self.do_request(rm, data, usr)
             jm = re.match(r"^/api/whiteboard/boards/([a-z0-9]+)/jobs(?:/([a-f0-9]{12})/(claim|result))?$", path)
             if jm:
                 return self.do_job(jm, data, usr)
@@ -1593,9 +2200,85 @@ def make_handler(store: Store, dist: Path, trust_header: str | None, test_user: 
                 with b.lock:
                     b.meta["title"] = str(data.get("title", "")).strip()[:80] or b.meta.get("title")
                     b.dirty = True
-                b.publish("meta", b.meta)
-                return self.send(200, b.meta)
+                b.publish("meta", b.meta_public())
+                return self.send(200, b.meta_public())
             return self.send(404, {"error": "not found"})
+
+        def do_request(self, rm, data, usr):
+            """'Ask the AI' requests (view links were already refused). New: a person's edit connection only {client, kind, note, ids}.
+            Status: {status, reply?, pid?, client} - people may set cancelled · done, agent tokens working · proposed · failed · declined."""
+            b = store.get(rm.group(1))
+            if not b:
+                return self.send(404, {"error": "no board"})
+            if not isinstance(data, dict):
+                return self.send(400, {"error": "body must be an object"})
+            agent = bool(usr.get("agent"))
+            client = str(data.get("client", ""))[:40]
+            if not CLIENT_ID.match(client):
+                return self.send(400, {"error": "client"})
+            if rm.group(2) is None:
+                if agent:
+                    return self.send(403, {"error": "a person's edit connection only"})
+                kind = data.get("kind", "auto")
+                if not isinstance(kind, str) or kind not in REQ_KINDS:
+                    return self.send(400, {"error": "kind", "allowed": list(REQ_KINDS)})
+                note = clean_note(data.get("note"))
+                if note is None:
+                    return self.send(400, {"error": T(f"메모는 {REQ_NOTE_MAX}자까지", f"note: up to {REQ_NOTE_MAX} characters")})
+                ids = data.get("ids")
+                if not isinstance(ids, list) or not ids or len(ids) > REQ_TARGETS_MAX or not all(isinstance(i, str) and 0 < len(i) <= 64 for i in ids):
+                    return self.send(400, {"error": T(f"ids 는 요소 id 목록(1–{REQ_TARGETS_MAX}개)", f"ids: a list of element ids (1-{REQ_TARGETS_MAX})")})
+                code, out = b.request_create(usr["name"], client, kind, note, ids)
+                return self.send(code, out)
+            rid, status = rm.group(2), data.get("status")
+            if not REQ_ID.match(rid):
+                return self.send(404, {"error": "no request"})
+            if not isinstance(status, str) or (status not in REQ_HUMAN and status not in REQ_AGENT):
+                return self.send(400, {"error": "status", "allowed": sorted(set(REQ_HUMAN) | set(REQ_AGENT))})
+            if (status in REQ_AGENT) != agent:
+                return self.send(403, {"error": T("에이전트 토큰만" if status in REQ_AGENT else "사람 편집 연결만",
+                                                  "agent token only" if status in REQ_AGENT else "a person's edit connection only")})
+            reply = pid = None
+            if "reply" in data:
+                if not agent:
+                    return self.send(400, {"error": "reply: agent only"})
+                reply = clean_note(data.get("reply"))
+                if reply is None:
+                    return self.send(400, {"error": T(f"reply 는 {REQ_NOTE_MAX}자까지", f"reply: up to {REQ_NOTE_MAX} characters")})
+            if data.get("pid") is not None:
+                if not agent or not isinstance(data["pid"], str) or not PID_RE.match(data["pid"]):
+                    return self.send(400, {"error": "pid"})
+                pid = data["pid"]
+            withdraw = data.get("withdraw")
+            if withdraw is not None and (not agent or not isinstance(withdraw, str) or not PID_RE.match(withdraw)):
+                return self.send(400, {"error": "withdraw: the pid of this request's proposal (agent only)"})
+            by = re.sub(r"\s*·\s*AI$", "", usr["name"]) if agent else usr["name"]
+            code, out = b.request_update(rid, status, by, client, agent, reply, pid, withdraw)
+            return self.send(code, out)
+
+        def do_proposal(self, pm, data, usr):
+            """Proposal card buttons (WP-6): {action: apply|revert|keep|dismiss, from_status: proposed|applied, client}. A person's edit
+            connection only (view links were already refused; an agent may place a proposal but never decide it)."""
+            b = store.get(pm.group(1))
+            if not b:
+                return self.send(404, {"error": "no board"})
+            if not isinstance(data, dict):
+                return self.send(400, {"error": "body must be an object"})
+            if not CLIENT_ID.match(str(data.get("client", ""))):
+                return self.send(400, {"error": "client"})
+            if usr.get("agent") or data.get("action") == "withdraw":   # agents may only take their own untouched card back; people choose
+                if not usr.get("agent") or data.get("action") != "withdraw":
+                    return self.send(403, {"error": T("사람 편집 연결만" if usr.get("agent") else "에이전트 토큰만",
+                                                      "a person's edit connection only" if usr.get("agent") else "agent token only")})
+                code, out = b.proposal_withdraw(pm.group(2), re.sub(r"\s*·\s*AI$", "", usr["name"]))
+                return self.send(code, out)
+            action, frm = data.get("action"), data.get("from_status")
+            if not isinstance(action, str) or action not in PROP_ACTIONS:
+                return self.send(400, {"error": "action", "allowed": list(PROP_ACTIONS)})
+            if frm not in ("proposed", "applied"):
+                return self.send(400, {"error": "from_status", "allowed": ["proposed", "applied"]})
+            code, out = b.proposal_act(pm.group(2), action, frm, usr["name"])
+            return self.send(code, out)
 
         def do_job(self, jm, data, usr):
             """Tab render queue (edit permission is already checked). Agents create jobs; a person's edit tab claims one and posts the result."""
@@ -1664,7 +2347,7 @@ def make_handler(store: Store, dist: Path, trust_header: str | None, test_user: 
                 print("import:", type(e).__name__, str(e)[:300], file=sys.stderr)
                 return self.send(400, {"error": T(f"가져오지 못했다({type(e).__name__})", f"Import failed ({type(e).__name__})")})
             if mode == "new":
-                res["meta"] = b.meta
+                res["meta"] = b.meta_public()
             return self.send(201 if mode == "new" else 200, res)
 
 

@@ -178,7 +178,7 @@ export async function prepareFile(file) {
     const url = await readAs(file, "readAsDataURL");
     if (mayEmbedScene(file)) {
       const bytes = new Uint8Array(await readAs(file, "readAsArrayBuffer"));
-      if (hasEmbeddedScene(bytes)) {   // image embedding a scene: the server unpacks it and imports that scene (the image itself is not inserted, same as Excalidraw)
+      if (hasEmbeddedScene(bytes)) {   // image embedding a scene: the server unpacks it and imports that scene (the image itself is not inserted: the file stands for the drawing it carries)
         if (url.length > MAX_FILE) throw new ImportError(tr("장면이 든 그림이 너무 커요(약 7.5 MB 까지)", "The image with an embedded scene is too big (up to about 7.5 MB)"));
         const prep = { name: String(file.name || "scene.png").slice(0, 120), title: title.replace(/\.excalidraw$/i, "") || title, content: url, files: [], kind: "embedded", count: null };
         checkBody({ name: prep.name, content: prep.content, title: prep.title, mode: "merge", at: { x: 0, y: 0 }, client: "imp-00000000" });

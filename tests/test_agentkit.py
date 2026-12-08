@@ -1,4 +1,4 @@
-"""Unit tests for the element factory (server/agentkit.py) and fractional index (server/fracindex.py).
+"""Unit tests for the element factory (server/agentkit.py) and stacking keys (server/zkeys.py).
 
 Live checks on screen (sending to an open board, reload, dragging) are in tests/live/live_agent_write.py (Playwright).
 """
@@ -15,6 +15,7 @@ import random
 import re
 import shutil
 import subprocess
+import time
 import unittest
 from pathlib import Path
 
@@ -28,30 +29,9 @@ def _load(name, file):
     return mod
 
 
-fi = _load("tb_fracindex_t", "fracindex.py")
+zk = _load("tb_zkeys_t", "zkeys.py")
 ak = _load("tb_agentkit_t", "agentkit.py")
-FI_JS = HERE / "web" / "node_modules" / "fractional-indexing" / "src" / "index.js"
-
-# Results of JS fractional-indexing 3.2.0 generateKeyBetween (captured with node; None = error)
-VECTORS = [
-    (None, None, "a0"), (None, "a0", "Zz"), (None, "Zz", "Zy"), ("a0", None, "a1"), ("a1", None, "a2"),
-    ("a0", "a1", "a0V"), ("a1", "a2", "a1V"), ("a0V", "a1", "a0l"), ("Zz", "a0", "ZzV"), ("Zz", "a1", "a0"),
-    (None, "Y00", "Xzzz"), ("bzz", None, "c000"), ("a0", "a0V", "a0G"), ("a0", "a0G", "a08"), ("b125", "b129", "b127"),
-    ("a0", "a1V", "a1"), ("Zz", "a01", "a0"), (None, "a0V", "a0"), (None, "b999", "b99"),
-    (None, "A00000000000000000000000000", None), (None, "A000000000000000000000000001", "A000000000000000000000000000V"),
-    ("zzzzzzzzzzzzzzzzzzzzzzzzzzy", None, "zzzzzzzzzzzzzzzzzzzzzzzzzzz"),
-    ("zzzzzzzzzzzzzzzzzzzzzzzzzzz", None, "zzzzzzzzzzzzzzzzzzzzzzzzzzzV"),
-    ("a00", None, None), ("a00", "a1", None), ("0", "1", None), ("a1", "a0", None), ("a5", None, "a6"),
-    ("az", None, "b00"), ("a9", "aA", "a9V"), ("aZ", "aa", "aZV"), ("ay", "az", "ayV"), ("Zy", "Zz", "ZyV"),
-    ("a0", "a01", "a00V"), ("a0001", None, "a1"), ("b00", None, "b01"), ("Yzzz", None, "Z0"), (None, "a", None),
-    ("a0x", "a0y", "a0xV"), ("a0xV", "a0y", "a0xl"), ("a1", "a10V", "a10G"), ("ZzV", "a0", "Zzl"), ("Zu", "Zz", "Zv"),
-    ("a0", "c000", "a1"),
-]
-N_VECTORS = [
-    (None, None, 5, ["a0", "a1", "a2", "a3", "a4"]), ("a0", None, 4, ["a1", "a2", "a3", "a4"]),
-    (None, "a0", 4, ["Zw", "Zx", "Zy", "Zz"]), ("a0", "a1", 7, ["a08", "a0G", "a0O", "a0V", "a0d", "a0l", "a0t"]),
-    ("a0", "a0V", 3, ["a08", "a0G", "a0O"]),
-]
+FI_JS = HERE / "web" / "node_modules" / "fractional-indexing" / "src" / "index.js"   # the editor's key library — used only as a checker
 
 BASE_FIELDS = {"id", "type", "x", "y", "width", "height", "angle", "strokeColor", "backgroundColor", "fillStyle",
                "strokeWidth", "strokeStyle", "roughness", "opacity", "groupIds", "frameId", "index", "roundness", "seed",
@@ -75,77 +55,188 @@ def _inside(inner, outer, tol=0.01):
             and inner["y"] + inner["height"] <= outer["y"] + outer["height"] + tol)
 
 
-class FracIndex(unittest.TestCase):
-    def test_fixed_vectors_match_js(self):
-        self.assertGreaterEqual(len(VECTORS), 30)
-        for a, b, want in VECTORS:
-            if want is None:
-                with self.assertRaises(ValueError, msg=(a, b)):
-                    fi.generate_key_between(a, b)
-            else:
-                self.assertEqual(fi.generate_key_between(a, b), want, (a, b))
-                self.assertEqual(ak.index_between(a, b), want, (a, b))
-        for a, b, n, want in N_VECTORS:
-            self.assertEqual(fi.generate_n_keys_between(a, b, n), want, (a, b, n))
+def _node_check(keys, pairs):
+    """Feed keys to the editor's own key library: next key above each one, n keys above each one, and a key between each pair.
+    -> {"after": [...], "n": [...], "between": [...]} with null where it threw; None when node or the library is missing."""
+    node = shutil.which("node")
+    if not node or not FI_JS.is_file():
+        return None
+    script = (
+        "import { generateKeyBetween as g, generateNKeysBetween as gn } from %s;\n"
+        "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{const q=JSON.parse(s);"
+        "const f=(fn)=>{try{return fn()}catch(e){return null}};"
+        "console.log(JSON.stringify({after:q.keys.map(k=>f(()=>g(k,null))),n:q.keys.map(k=>f(()=>gn(k,null,3))),"
+        "between:q.pairs.map(([a,b])=>f(()=>g(a,b)))}))});"
+    ) % json.dumps(FI_JS.as_uri())
+    r = subprocess.run([node, "--input-type=module", "-e", script], input=json.dumps({"keys": keys, "pairs": pairs}),
+                       capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        raise AssertionError(r.stderr)
+    return json.loads(r.stdout)
 
-    def test_keys_sorted_between(self):
+
+class ZKeys(unittest.TestCase):
+    """09 plan WP-10a X1: keys Cera writes have the editor's key shape, sort above the given top and among themselves,
+    and the editor's key library accepts them as input."""
+
+    def check_run(self, top, keys, n):
+        self.assertEqual(len(keys), n)
+        for k in keys:
+            self.assertTrue(zk.is_valid_key(k), k)                            # 1 shape
+        self.assertTrue(top is None or all(k > top for k in keys), (top, keys[:3]))   # 2 above the top
+        self.assertTrue(all(a < b for a, b in zip(keys, keys[1:])))                  #   and ascending
+
+    def test_shape_and_order(self):
+        for top in (None, "a0", "a5", "a0V", "Zz", "Zu", "Y00", "Xzzz", "b125", "bzz", "c000", "a1zzzV", "A000000000000000000000000001"):
+            self.check_run(top, zk.keys_after(top, 70), 70)
+        self.assertEqual(zk.keys_after(None, 3), ["a0", "a1", "a2"])
+        self.assertEqual(zk.keys_after("a5", 2), ["a6", "a7"])
+        self.assertEqual(zk.keys_after("Zz", 1), ["a0"])                   # from below zero across into 'a'
+        self.assertEqual(zk.keys_after("a0V", 1), ["a1"])                  # a key with a fraction: the next integer part
+        self.assertEqual(zk.keys_after("a5", 0), [])
+
+    def test_edges(self):
+        # 4 the integer part grows a digit when a band is full
+        self.assertEqual(zk.keys_after("ay", 3), ["az", "b00", "b01"])
+        self.assertEqual(zk.keys_after("bzz", 1), ["c000"])
+        self.assertEqual(zk.keys_after("Yzz", 1), ["Z0"])
+        # a very large n
+        many = zk.keys_after("a0", 10000)
+        self.check_run("a0", many, 10000)
+        self.assertEqual(len(set(many)), 10000)
+        # malformed keys and n
+        for bad in ("", "a", "a00", "0", "a0 ", "a0-", "b1", "A000000000000000000000000000", 5, None):
+            self.assertFalse(zk.is_valid_key(bad), bad)
+            if bad is not None:
+                with self.assertRaises(ValueError, msg=bad):
+                    zk.keys_after(bad, 1)
+        with self.assertRaises(ValueError):
+            zk.keys_after("a0", -1)
+        # the very last integer part: keys go on in the fraction (a board imported as new can start there — r1 U2)
+        last = "z" + "z" * 26
+        self.assertTrue(zk.is_valid_key(last))
+        for top, n in ((last, 1), (last, 70), (last + "V", 5), (last + "zz", 3), ("z" * 26 + "y", 4), ("z" * 26 + "x", 200)):
+            run = zk.keys_after(top, n)
+            self.check_run(top, run, n)
+            self.assertTrue(all(len(k) <= len(top) + 4 for k in run), run[-1])   # the fraction grows only as needed
+        self.assertEqual(zk.keys_after("z" * 26 + "y", 2)[0], last)            # the last integer part is used before any fraction
+        k = last                                                                  # r2 V5: one at a time (board_add after board_add)
+        for _ in range(150):
+            nxt = zk.keys_after(k, 1)[0]
+            self.assertTrue(zk.is_valid_key(nxt) and nxt > k, (k, nxt))
+            k = nxt
+        self.assertLessEqual(len(k), 27 + 4, k)
+        chained = zk.keys_after(zk.keys_after(last, 3)[-1], 3)                 # and again from such a key
+        self.check_run(zk.keys_after(last, 3)[-1], chained, 3)
+        # the low end: keys just above the reserved key and above a key with a fraction on the reserved integer part
+        for top in ("A" + "0" * 25 + "1", "A" + "0" * 26 + "V"):
+            self.check_run(top, zk.keys_after(top, 5), 5)
+        for good in ("a0", "a0V", "Zz", "b125", "A000000000000000000000000001", "a1zzzV"):
+            self.assertTrue(zk.is_valid_key(good), good)
+
+    def test_editor_library_accepts_keys(self):
+        # 3 the editor's own library takes our keys as input without throwing and answers in order
+        rnd = random.Random(20261203)
+        keys = []
+        for top in (None, "a0", "Zz", "ay", "bzz", "Yzz", "a1zzzV", "A000000000000000000000000001", "A" + "0" * 26 + "V",
+                    "z" * 26 + "y", "z" * 27, "z" * 27 + "zz"):
+            keys += zk.keys_after(top, 5)
+        keys += zk.keys_after("z" * 27, 100)[-3:]
+        keys += rnd.sample(zk.keys_after("a0", 10000), 40)
+        keys = sorted(set(keys))
+        pairs = [[a, b] for a, b in zip(keys, keys[1:])]
+        js = _node_check(keys, pairs)
+        if js is None:
+            self.skipTest("node 또는 web/node_modules/fractional-indexing 없음")
+        for k, nxt, three in zip(keys, js["after"], js["n"]):
+            self.assertIsNotNone(nxt, k)
+            self.assertGreater(nxt, k)
+            self.assertIsNotNone(three, k)
+            self.assertTrue(all(x > k for x in three), (k, three))
+        for (a, b), mid in zip(pairs, js["between"]):
+            self.assertIsNotNone(mid, (a, b))
+            self.assertTrue(a < mid < b, (a, mid, b))
+
+    def test_validity_agrees_with_editor_library(self):
+        # the editor library throws on exactly the keys we call invalid (random base-62 strings near the key shape; the library does not
+        # check the digit alphabet, Cera does — so stray characters are covered in test_edges, not here)
         rnd = random.Random(7)
-        keys = ["a0"]
+        cands = ["A000000000000000000000000000", "a00", "a0", "Zz0", "zzzzzzzzzzzzzzzzzzzzzzzzzzz"]
         for _ in range(400):
-            i = rnd.randrange(len(keys) + 1)
-            a = keys[i - 1] if i > 0 else None
-            b = keys[i] if i < len(keys) else None
-            k = fi.generate_key_between(a, b)
-            self.assertTrue((a is None or a < k) and (b is None or k < b), (a, k, b))
-            keys.insert(i, k)
-        self.assertEqual(keys, sorted(keys))
+            head = rnd.choice("abcxyzAYZ0 ")
+            cands.append(head + "".join(rnd.choice(zk.DIGITS) for _ in range(rnd.randrange(0, 6))))
+        js = _node_check(cands, [])
+        if js is None:
+            self.skipTest("node 또는 web/node_modules/fractional-indexing 없음")
+        for k, nxt in zip(cands, js["after"]):
+            self.assertEqual(zk.is_valid_key(k), nxt is not None, k)
+
+
+class StackOrder(unittest.TestCase):
+    """backlog 'Order after a reload': a whole board is handed out bottom to top by key, whatever order the elements arrived in."""
+
+    def el(self, i, key):
+        return {"id": i, "index": key}
+
+    def ids(self, els):
+        return [e["id"] for e in zk.stack_order(els)]
+
+    def test_by_key_not_by_arrival(self):
+        # three drawn in order, then a person sends the last one behind the first: only its key changes
+        els = [self.el("p", "a0"), self.el("q", "a1"), self.el("r", "Zz")]
+        self.assertEqual(self.ids(els), ["r", "p", "q"])
+        self.assertEqual(self.ids([self.el("p", "a1"), self.el("q", "a0V"), self.el("r", "a0")]), ["r", "q", "p"])
+        self.assertEqual(self.ids([self.el("p", "b00"), self.el("q", "az"), self.el("r", "Yzz")]), ["r", "q", "p"])   # plain string order across lengths
+
+    def test_same_key_goes_by_id(self):
+        # two people can give the same key at the same moment; every tab then puts the smaller id below
+        self.assertEqual(self.ids([self.el("m", "a1"), self.el("b", "a1"), self.el("z", "a0")]), ["z", "b", "m"])
+        self.assertEqual(self.ids([self.el("b", "a1"), self.el("m", "a1"), self.el("z", "a0")]), ["z", "b", "m"])
+
+    def test_no_key_goes_on_top_in_the_order_given(self):
+        for bad in (None, "", "a", "a00", 7, "a0 "):
+            els = [self.el("p", "a5"), self.el("x", bad), self.el("q", "a1"), self.el("y", bad)]
+            self.assertEqual(self.ids(els), ["q", "p", "x", "y"], bad)
+        self.assertEqual(self.ids([self.el("x", None), self.el("y", None), self.el("p", "Zz")]), ["p", "x", "y"])
+        self.assertEqual(self.ids([{"id": "y"}, {"id": "x"}, {"id": "z"}]), ["y", "x", "z"])   # a board with no keys at all keeps its order
+        self.assertEqual(self.ids([]), [])
+        odd = ["not an element", self.el("p", "a0")]
+        self.assertEqual(zk.stack_order(odd), [odd[1], odd[0]])
+        # the key picked for something new is above every place a tab may give the ones without a key
+        els = [self.el("p", "a5"), self.el("x", None), self.el("y", None)]
+        self.assertGreater(ak.next_index(els), zk.keys_after("a5", 2)[-1])
+
+    def test_new_list_same_objects_any_iterable(self):
+        els = {"p": self.el("p", "a1"), "q": self.el("q", "a0")}
+        before = json.dumps(els)
+        out = zk.stack_order(els.values())
+        self.assertIsInstance(out, list)
+        self.assertIs(out[0], els["q"])
+        self.assertIs(out[1], els["p"])
+        self.assertEqual(json.dumps(els), before)
+        self.assertEqual(list(els), ["p", "q"])
+
+    def test_a_loading_tab_has_nothing_to_rewrite(self):
+        # a tab keeps a loaded list as it is exactly when the keys are valid and strictly ascending in list order
+        rnd = random.Random(20261205)
+        keys = zk.keys_after("Yzz", 300) + ["a0V", "a0G", "a1zzzV", "Zzz"] + zk.keys_after("z" * 27, 5)
         self.assertEqual(len(set(keys)), len(keys))
+        for _ in range(20):
+            rnd.shuffle(keys)
+            out = [e["index"] for e in zk.stack_order([self.el("e%d" % i, k) for i, k in enumerate(keys)])]
+            self.assertTrue(all(a < b for a, b in zip(out, out[1:])))
+            self.assertEqual(sorted(out), sorted(keys))
 
-    def test_random_pairs_match_node(self):
-        node = shutil.which("node")
-        if not node or not FI_JS.is_file():
-            self.skipTest("node 또는 web/node_modules/fractional-indexing 없음 — node 비교 건너뜀")
-        rnd = random.Random(20261126)
-        pool = ["a0"]
-        while len(pool) < 300:   # random insertions produce keys of varied lengths, including keys at the head
-            i = rnd.randrange(len(pool) + 1)
-            pool.insert(i, fi.generate_key_between(pool[i - 1] if i else None, pool[i] if i < len(pool) else None))
-        pool += ["Zz", "Y00", "bzz", "zzzzzzzzzzzzzzzzzzzzzzzzzzz", "A000000000000000000000000001", "c000", "b125"]
-        pool = sorted(set(pool))
-        cases = []
-        while len(cases) < 200:
-            x, y = sorted(rnd.sample(pool, 2))
-            mode = rnd.randrange(4)
-            cases.append([x if mode != 1 else None, y if mode != 2 else None] if mode != 3 else [x, None])
-        cases += [[None, None], [None, pool[0]], [pool[-1], None]]
-        ns = [[c[0], c[1], rnd.randrange(2, 6)] for c in cases[:40]]
-        script = (
-            "import { generateKeyBetween as g, generateNKeysBetween as gn } from %s;\n"
-            "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{const q=JSON.parse(s);"
-            "const f=(fn)=>{try{return fn()}catch(e){return null}};"
-            "console.log(JSON.stringify({one:q.one.map(([a,b])=>f(()=>g(a,b))),n:q.n.map(([a,b,k])=>f(()=>gn(a,b,k)))}))});"
-        ) % json.dumps(FI_JS.as_uri())
-        r = subprocess.run([node, "--input-type=module", "-e", script], input=json.dumps({"one": cases, "n": ns}),
-                           capture_output=True, text=True, timeout=60)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        js = json.loads(r.stdout)
-
-        def py(fn):
-            try:
-                return fn()
-            except ValueError:
-                return None
-
-        for (a, b), want in zip(cases, js["one"]):
-            self.assertEqual(py(lambda: fi.generate_key_between(a, b)), want, (a, b))
-        for (a, b, k), want in zip(ns, js["n"]):
-            self.assertEqual(py(lambda: fi.generate_n_keys_between(a, b, k)), want, (a, b, k))
-
-    def test_valid_key(self):
-        for k in ("a0", "a0V", "Zz", "b125"):
-            self.assertTrue(fi.is_valid_key(k), k)
-        for k in (None, "", "a00", "a", "0", 5, "a0 ", "a0-"):
-            self.assertFalse(fi.is_valid_key(k), k)
+    def test_large_board_is_quick(self):
+        rnd = random.Random(3)
+        keys = zk.keys_after(None, 20000)
+        rnd.shuffle(keys)
+        els = [self.el("e%d" % i, k) for i, k in enumerate(keys)]
+        t0 = time.perf_counter()
+        out = zk.stack_order(els)
+        took = time.perf_counter() - t0
+        self.assertEqual([e["index"] for e in out], sorted(keys))
+        self.assertLess(took, 1.0, took)   # runs under the board lock on every full load
 
 
 class Factory(unittest.TestCase):
@@ -190,8 +281,8 @@ class Factory(unittest.TestCase):
                 self.assertEqual((lab["textAlign"], lab["verticalAlign"]), ("center", "middle"))
                 self.assertEqual(lab["originalText"], text)
                 self.assertTrue(_inside(lab, box), (shape, text))
-                # stays within the text width Excalidraw allows for that box (no overflow)
-                self.assertLessEqual(lab["width"], ak._inner_max_width(box["width"], shape) + 0.01, (shape, text))
+                # stays within the room the box leaves for text (no overflow)
+                self.assertLessEqual(lab["width"], ak.label_width(box["width"], shape) + 0.01, (shape, text))
                 self.assertLessEqual(lab["width"], ak.LABEL_MAX_WIDTH + 1)
                 tw, th = ak.measure_text(lab["text"], lab["fontSize"], lab["fontFamily"])
                 self.assertEqual((lab["width"], lab["height"]), (tw, th))
@@ -203,6 +294,31 @@ class Factory(unittest.TestCase):
         self.assertEqual(len(ak.make_box("rectangle")), 1)
         with self.assertRaises(ValueError):
             ak.make_box("hexagon", "x")
+
+    def test_label_inside_shape_outline(self):
+        """09 plan WP-10a X2: the label's corners sit inside the shape's real outline (ellipse / diamond equation) with LABEL_PAD to spare,
+        and label_width / shape_size agree (a box sized for a text leaves at least that text's width of room)."""
+        texts = ("A", "예?", "아주 긴 한국어 라벨이 들어가면 상자가 넓어지고 줄도 바뀐다", "Mixed 한글 and English WWW", "한 줄\n두 줄\n세 줄\n네 줄")
+        for shape in ak.SHAPES:
+            for text in texts:
+                for w in (None, 120, 260):
+                    box, lab = ak.make_box(shape, text, w=w)
+                    a, b = box["width"] / 2, box["height"] / 2
+                    cx, cy = box["x"] + a, box["y"] + b
+                    hx = abs(lab["x"] - cx) + ak.LABEL_PAD   # half extents of the label plus the gap
+                    hy = abs(lab["y"] - cy) + ak.LABEL_PAD
+                    if shape == "ellipse":
+                        reach = (hx / a) ** 2 + (hy / b) ** 2
+                    elif shape == "diamond":
+                        reach = hx / a + hy / b
+                    else:
+                        reach = max(hx / a, hy / b)
+                    self.assertLessEqual(reach, 1.0 + 1e-9, (shape, text, w, box["width"], box["height"]))
+            for t in (1, 37.5, 99, 280):
+                bw, bh = ak.shape_size(t, t / 2, shape)
+                self.assertGreaterEqual(ak.label_width(bw, shape), t, (shape, t))
+                self.assertGreaterEqual(bh, t / 2 + 2 * ak.LABEL_PAD)
+            self.assertGreaterEqual(ak.label_width(ak.BOX_MIN[0], shape), 0)
 
     def test_arrow_binding_pairs(self):
         a = ak.make_box("rectangle", "A", 0, 0)
@@ -259,6 +375,57 @@ class Factory(unittest.TestCase):
         long = ak.wrap_text("가" * 30, 100, 20, 6)
         self.assertTrue(all(len(x) <= 5 for x in long.split("\n")))
         self.assertEqual(long.replace("\n", ""), "가" * 30)
+
+
+class ArrowLabel(unittest.TestCase):
+    """09 plan WP-10 r1 U1: an arrow label folds within a share of the arrow, but never below its longest word or a few characters' width —
+    a short arrow's label is not split into a column of single letters, a long arrow's label leaves both ends showing."""
+
+    def label(self, length, text):
+        arr, lab = ak.make_arrow((0, 0), (length, 0), text)
+        return arr, lab, lab["text"].split("\n")
+
+    def test_short_arrow_keeps_words(self):
+        for text in ("예", "아니오", "yes no maybe", "확인 후 다음 단계", "가나다라마바사아자차카타파하", "loooooooooongword x"):
+            for length in (20, 40, 80):
+                _, lab, lines = self.label(length, text)
+                for word in text.split():   # no word is cut across lines
+                    self.assertTrue(any(word in ln for ln in lines), (text, length, lines))
+                self.assertLessEqual(len(lines), len(text.split()), (text, length, lines))
+        _, lab, lines = self.label(30, "아주 긴 설명 " * 6)    # many short words still share lines (a few characters' width at least)
+        self.assertTrue(all(len(ln.replace(" ", "")) >= 4 for ln in lines[:-1]), lines)
+        _, lab, lines = self.label(30, "x" * 200)              # one huge unbroken word: capped, folds but not letter by letter
+        self.assertLessEqual(lab["width"], ak.LABEL_MAX_WIDTH + 1)
+        self.assertTrue(all(len(ln) >= 10 for ln in lines[:-1]), lines)
+
+    def test_same_lines_as_editor_refold(self):
+        """r2 V4: when a person edits an arrow label the editor re-folds it at its own width; Cera's lines equal that re-fold
+        unless one word is longer than the editor's width (Cera keeps the word whole)."""
+        # the editor's own numbers, written out: 70 % of the arrow's width, and never under 11 font sizes (review r3 - not read back
+        # from the function under test)
+        self.assertAlmostEqual(ak.editor_arrow_label_width(400, 16), 0.7 * 400)
+        self.assertAlmostEqual(ak.editor_arrow_label_width(100, 20), 11 * 20)
+        rnd = random.Random(20261203)
+        words = ["예", "아니오", "다음", "단계로", "확인", "yes", "no", "maybe", "input", "데이터를", "정리한다", "→", "loop", "검토"]
+        checked = 0
+        for _ in range(3000):
+            text = " ".join(rnd.choice(words) for _ in range(rnd.randrange(1, 14)))
+            span, fs = rnd.uniform(0, 900), rnd.choice((12, 16, 20))
+            editor = ak.editor_arrow_label_width(span, fs)
+            if max(ak.measure_text(w, fs)[0] for w in text.split()) > editor:
+                continue
+            mine = ak.wrap_text(text, ak.arrow_label_width(text, span, fs), fs, ak.DEFAULT_FONT)
+            self.assertEqual(mine, ak.wrap_text(text, editor, fs, ak.DEFAULT_FONT), (text, span, fs))
+            checked += 1
+        self.assertGreater(checked, 2500)
+
+    def test_long_arrow_ends_visible(self):
+        for length in (400, 800):
+            arr, lab, lines = self.label(length, "수집한 자료를 정리해서 다음 단계로 넘긴다 " * 3)
+            self.assertGreater(len(lines), 1)
+            self.assertGreater(lab["x"], arr["x"] + 0.1 * length)
+            self.assertLess(lab["x"] + lab["width"], arr["x"] + 0.9 * length)
+            self.assertLessEqual(lab["width"], ak.arrow_label_width(lab["originalText"], length, 16, ak.DEFAULT_FONT) + 0.01)
 
 
 class Index(unittest.TestCase):
@@ -518,7 +685,7 @@ class ReviewR1(unittest.TestCase):
         box, lab = ak.make_box("rectangle", "A→B→C→D→E→F→G→H→I→J→K→L→M→N")
         for line in lab["text"].split("\n"):
             real = sum(NUNITO_REAL.get(c, 1.0) for c in line) * 20   # measured on-screen width (-> is 1.0em)
-            self.assertLessEqual(real, ak._inner_max_width(box["width"], "rectangle"), line)
+            self.assertLessEqual(real, ak.label_width(box["width"], "rectangle"), line)
 
     # the summary uses the original text (originalText)
     def test_f5_describe_uses_original_text(self):
@@ -668,7 +835,7 @@ class Py39(unittest.TestCase):
         py = Path("/usr/bin/python3")
         if not py.exists():
             self.skipTest("/usr/bin/python3 없음")
-        code = ("import sys; sys.path.insert(0, %r); import agentkit, fracindex; "
+        code = ("import sys; sys.path.insert(0, %r); import agentkit, zkeys; "
                 "b = agentkit.make_box('rectangle', 'A'); print(sys.version_info[:2], agentkit.next_index(b))") % str(HERE / "server")
         r = subprocess.run([str(py), "-c", code], capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)

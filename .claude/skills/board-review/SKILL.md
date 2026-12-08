@@ -5,7 +5,7 @@ description: Cera 변경을 독립 검토하는 점검표 — 정확성, 여러 
 
 # board-review
 
-먼저 `git diff main...HEAD --stat` 와 해당 파일 diff 를 읽는다. 구현자 메모(`03_impl_*`)는 읽지 않는다. 2라운드부터는 이전 지적 파일(리뷰어마다 하나 — neon · opus, 대체 때는 hydrogen · luna · codex)과 고친 부분의 diff 만 본다. 통과 기준 수치는 `board-orchestrator/references/eval-goals.md` 의 A 표.
+먼저 `git diff main...HEAD --stat` 와 해당 파일 diff 를 읽는다. 구현자 메모(`03_impl_*`)는 읽지 않는다. 2라운드부터는 이전 지적 파일(리뷰어마다 하나 — fable · opus, 대체 때는 codex. 2026-11-28 이전 라운드의 neon · hydrogen · luna 파일은 ① 자리 것이라 Fable 리뷰어가 이어받는다)과 고친 부분의 diff 만 본다. 통과 기준 수치는 `board-orchestrator/references/eval-goals.md` 의 A 표.
 
 **적대적 리뷰:** 이 코드를 깨는 입력 · 순서 · 기기를 찾는 것이 일이다. 시험을 직접 돌려 재현한 것을 우선한다. 재현 못 한 의심은 '확인 못 함' 으로 한 줄만.
 
@@ -16,7 +16,7 @@ description: Cera 변경을 독립 검토하는 점검표 — 정확성, 여러 
 4. **IME · 단축키** — 한글 조합 중 Enter/단축키가 먹히는지(`isComposing`), 입력창 안 단축키가 보드로 새는지.
 5. **보기 전용** — view role 에서 편집이 가능해지는 구멍.
 6. **성능** — 첫 화면 번들에 무거운 것이 들어왔는가(`npx vite build` 출력의 index-*.js 크기를 main 과 비교), onChange 안의 무거운 계산, 펜 입력 중 지연.
-7. **라이선스** — 옮긴 코드 · 새 의존성 · 글꼴의 라이선스와 고지.
+7. **독자 구현 · 라이선스** — 다른 프로젝트의 코드 · 문장을 옮기거나 구조째 따라 쓴 곳이 없는가(있으면 고침: 아이디어만 남기고 다시 설계). 주석 · 문서가 기능을 남의 것으로 소개하지 않는가. 새 의존성 · 글꼴의 라이선스와 고지.
 8. **보안** — 사용자 입력을 innerHTML/SVG 로 넣는 곳(XSS), data URL 종류, 서버 쪽 크기 제한.
 9. **회귀** — 기존 기능(글 입력 시트, 수식, PNG 저장, 메뉴, 초대 링크)이 깨질 수 있는 변경.
 

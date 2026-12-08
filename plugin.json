@@ -1,8 +1,8 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "cera",
-  "version": "0.5.0",
-  "description": "Temporary, link-shared collaborative whiteboard (Excalidraw-based, live cursors, LaTeX math, Korean fonts). One command gives an invite link via a Cloudflare quick tunnel; also an always-on personal board on your own domain (named tunnel, optional Cloudflare Access), .excalidraw import, and a stdio MCP server so Claude Code, Codex and Antigravity agents can read and draw on boards.",
+  "version": "0.6.0",
+  "description": "Link-shared whiteboard for rough thinking with people and coding agents. One command gives an invite link via a Cloudflare quick tunnel (the board closes itself); also an always-on personal board on your own domain (named tunnel, optional Cloudflare Access). Agents read and draw over a stdio MCP server with version-guarded edits and answer Ask AI requests with proposals placed beside the original (Claude Code, Codex, Antigravity). Live cursors, LaTeX math, Korean fonts, .excalidraw import and export.",
   "author": {
     "name": "Joonoh Park",
     "url": "https://github.com/Joonoh991119"

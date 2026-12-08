@@ -10,9 +10,9 @@
     {
       "name": "cera",
       "source": "./",
-      "version": "0.5.0",
+      "version": "0.6.0",
       "category": "productivity",
-      "description": "One command → a temporary collaborative whiteboard with an invite link (edit / view-only), auto-expiring; or an always-on personal board on your own domain. Excalidraw-based, live cursors, LaTeX math, .excalidraw import, MCP server for agents.",
+      "description": "One command → a temporary collaborative whiteboard with an invite link (edit / view-only), auto-expiring; or an always-on personal board on your own domain. Agents read and draw over MCP, and hand sketches become proposals beside the original. Live cursors, LaTeX math, .excalidraw import.",
       "tags": [
         "whiteboard",
         "collaboration",

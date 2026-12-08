@@ -125,8 +125,6 @@ def render(root: Path = ROOT) -> str:
               "Gaegu, Noto Sans KR, Nanum Pen Script, Black Han Sans, Nanum Gothic Coding, Jua, Nanum Myeongjo, Dokdo, "
               "Poor Story, Do Hyeon — SIL Open Font License 1.1. Copyright notices and the license text: "
               "`web/public/kfonts/LICENSE.txt` (shipped as `kfonts/LICENSE.txt` in the bundle).", "",
-              "## Code ported into this repository", "",
-              "- `server/fracindex.py` — from rocicorp/fractional-indexing (CC0-1.0).", "",
               f"## npm packages ({len(pkgs)}, production dependencies from `web/package-lock.json`)", "",
               "| Package | Version | License |", "|---|---|---|"]
     by_text = {}
