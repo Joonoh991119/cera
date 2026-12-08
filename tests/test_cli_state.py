@@ -48,11 +48,11 @@ def get(port, path, headers):
 
 
 def copy_tree(dst: Path):
-    """A fake repository holding only bin/cera and server/{server,security,supervise,i18n,env}.py (ROOT becomes this)."""
+    """A fake repository holding only bin/cera and server/{server,security,supervise,i18n,env,zkeys}.py (ROOT becomes this)."""
     (dst / "bin").mkdir(parents=True)
     (dst / "server").mkdir()
     shutil.copy(CLI, dst / "bin" / "cera")
-    for n in ("server.py", "security.py", "supervise.py", "i18n.py", "env.py"):
+    for n in ("server.py", "security.py", "supervise.py", "i18n.py", "env.py", "zkeys.py"):   # what `cera start` loads
         shutil.copy(HERE / "server" / n, dst / "server" / n)
     return dst
 

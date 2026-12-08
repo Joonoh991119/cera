@@ -3,6 +3,7 @@ import base64
 import importlib.util
 import json
 import http.client
+import sys
 import tempfile
 import threading
 import unittest
@@ -201,7 +202,7 @@ class Api(unittest.TestCase):
         self.assertEqual(order(), [("r", "Zz"), ("q", "ZzV"), ("p", "a0")])
         self.assertEqual(post([{**drawn[1], "version": 3, "index": "Zy", "isDeleted": True}]), 1)   # an erased element is placed by its key too
         self.assertEqual([i for i, _ in order()], ["q", "r", "p"])
-        self.assertEqual(post([{"id": "n", "type": "rectangle", "version": 1, "versionNonce": 1}]), 1)   # no key yet: on top
+        self.assertEqual(post([{"id": "n", "type": "rectangle", "version": 1, "versionNonce": 1}]), 1)   # no key: the server gives the next one, on top
         self.assertEqual(post([{"id": "o", "type": "rectangle", "version": 1, "versionNonce": 1, "index": "Zx"}]), 1)
         ids = lambda: [e["id"] for e in self.call("GET", f"/api/whiteboard/boards/{bid}")[1]["elements"]]
         self.assertEqual(ids(), ["o", "q", "r", "p", "n"])
@@ -209,6 +210,70 @@ class Api(unittest.TestCase):
         self.store.get(bid).save()
         again = srv.Store(Path(self.tmp.name)).get(bid)
         self.assertEqual([e["id"] for e in again.stacked()], ["o", "q", "r", "p", "n"])
+
+    def test_every_element_gets_a_key_on_the_way_in(self):
+        """Review r1 (both reviewers): an element written straight to the API without a stacking key (or with a malformed one) was left
+        for each tab to place on its own — an open tab at the bottom, a tab that loads later on top — and they never agreed. The server
+        gives it a key before anyone sees it: on top if it is new, its old key if it is a new version of an element on the board."""
+        st, b = self.call("POST", "/api/whiteboard/boards", {"title": "키"})
+        bid, board = b["id"], self.store.get(b["id"])
+        post = lambda els: self.call("POST", f"/api/whiteboard/boards/{bid}/elements", {"client": "c1", "elements": els})[1]["accepted"]
+        got = lambda: [(e["id"], e["index"], e["version"]) for e in self.call("GET", f"/api/whiteboard/boards/{bid}")[1]["elements"]]
+        el = lambda i, v=1, **kw: {"id": i, "type": "rectangle", "version": v, "versionNonce": 1, **kw}
+        self.assertEqual(post([el("x")]), 1)                                         # an empty board: the first key
+        self.assertEqual(got(), [("x", "a0", 1)])
+        self.assertEqual(post([el("p", index="a5"), el("q", index="Zz")]), 2)
+        sent = [el("m1"), el("bad", index="a00"), el("k", index="a9"), el("m2", index=None), el("m3", index=7)]
+        before = json.dumps(sent)
+        self.assertEqual(post(sent), 5)                                              # several at once: above everything, in the order sent
+        self.assertEqual(json.dumps(sent), before)
+        self.assertEqual(got(), [("q", "Zz", 1), ("x", "a0", 1), ("p", "a5", 1), ("m1", "a6", 1), ("bad", "a7", 1), ("k", "a9", 1), ("m2", "aA", 1), ("m3", "aB", 1)])
+        # a new version without a key keeps the place the element has (also when the place was changed by a person, and when it is erased)
+        self.assertEqual(post([{**el("q", 2), "x": 5}, el("m1", 2, index="a5V"), el("p", 2, isDeleted=True)]), 3)
+        self.assertEqual(post([el("m1", 3)]), 1)
+        self.assertEqual(got(), [("q", "Zz", 2), ("x", "a0", 1), ("p", "a5", 2), ("m1", "a5V", 3), ("bad", "a7", 1), ("k", "a9", 1), ("m2", "aA", 1), ("m3", "aB", 1)])
+        # a version that loses is not stored and takes no key
+        self.assertEqual(post([el("k", 1, index=None), el("late")]), 1)
+        self.assertEqual(got()[-1], ("late", "aC", 1))
+        # what other connections are told carries the key too
+        seen = [d["elements"] for (n, frm, ev, d) in board.log if ev == "elements"]
+        self.assertTrue(all(srv.zkeys.is_valid_key(e.get("index")) for batch in seen for e in batch))
+        # the server module holds the key module from the start (review r1: loading it inside the first requests raced)
+        self.assertIs(srv.zkeys, sys.modules["cera_zkeys"])
+
+    def test_board_file_without_keys_gets_them_on_load(self):
+        """A board saved before keys were given on the way in: elements without a valid key get the keys above the top, in stored order,
+        once, when the file is loaded — so no tab is handed an element it has to place by itself."""
+        root = Path(self.tmp.name) / "boards" / "oldboard1"
+        root.mkdir(parents=True)
+        els = [{"id": "n1", "version": 3, "versionNonce": 9}, {"id": "p", "version": 1, "versionNonce": 1, "index": "a2"},
+               {"id": "bad", "version": 1, "versionNonce": 1, "index": "a10"}, {"id": "q", "version": 1, "versionNonce": 1, "index": "a0"}]
+        (root / "board.json").write_text(json.dumps({"meta": {"title": "옛"}, "elements": els}), encoding="utf-8")
+        b = srv.Board(root, "oldboard1")
+        self.assertEqual([(e["id"], e["index"], e["version"]) for e in b.stacked()], [("q", "a0", 1), ("p", "a2", 1), ("n1", "a3", 3), ("bad", "a4", 1)])
+        self.assertEqual(list(b.elements), ["n1", "p", "bad", "q"])                 # stored order is not changed
+        self.assertTrue(b.dirty)
+        b.save()
+        again = srv.Board(root, "oldboard1")
+        self.assertFalse(again.dirty)
+        self.assertEqual([(e["id"], e["index"]) for e in again.stacked()], [("q", "a0"), ("p", "a2"), ("n1", "a3"), ("bad", "a4")])
+        (root / "board.json").write_text(json.dumps({"meta": {}, "elements": [{"id": "only", "version": 1}]}), encoding="utf-8")
+        self.assertEqual(srv.Board(root, "oldboard1").elements["only"]["index"], "a0")
+
+    def test_arrival_order_on_request(self):
+        """?order=arrival gives the list as stored (review r1: an agent reading raw elements page by page must not skip or repeat one
+        when a person reorders between two pages). The default stays bottom to top."""
+        st, b = self.call("POST", "/api/whiteboard/boards", {"title": "도착 순서"})
+        bid = b["id"]
+        els = [{"id": i, "type": "rectangle", "version": 1, "versionNonce": 1, "index": k} for i, k in (("p", "a2"), ("q", "a0"), ("r", "a1"))]
+        self.call("POST", f"/api/whiteboard/boards/{bid}/elements", {"client": "c1", "elements": els})
+        ids = lambda query="": [e["id"] for e in self.call("GET", f"/api/whiteboard/boards/{bid}{query}")[1]["elements"]]
+        self.assertEqual(ids("?order=arrival"), ["p", "q", "r"])
+        self.assertEqual(ids(), ["q", "r", "p"])
+        self.assertEqual(ids("?order=other"), ["q", "r", "p"])
+        self.call("POST", f"/api/whiteboard/boards/{bid}/elements", {"client": "c1", "elements": [{**els[1], "version": 2, "index": "a9"}]})   # q to the front
+        self.assertEqual(ids("?order=arrival"), ["p", "q", "r"])
+        self.assertEqual(ids(), ["r", "p", "q"])
 
     def test_websocket_reset_is_bottom_to_top(self):
         """A reconnecting tab that gets the whole board in the first message (reset) gets it in stacking order too."""

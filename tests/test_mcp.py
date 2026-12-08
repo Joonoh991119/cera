@@ -1125,6 +1125,34 @@ class Size(Base):
         self.assertEqual(doc2["offset"], doc["next_offset"])
         self.assertFalse({e["id"] for e in doc2["elements"]} & {e["id"] for e in doc["elements"]}, "이어 읽기는 겹치지 않는다")
 
+    def test_reading_on_with_offset_while_a_person_reorders(self):
+        """Review r1: raw elements are read page by page in the order they were first written, so a person who moves something in
+        front or behind between two pages makes the agent neither skip an element nor read one twice. A summary still follows the
+        order people see."""
+        m = self.mcp()
+        m.init()
+        o = m.ok("site_open", {"tunnel": "none"}, timeout=120)["structuredContent"]
+        sid, bid = o["site"], o["board"]
+        port, h = self.human(sid)
+        els = [{"id": f"e{i}", "type": "rectangle", "x": i * 20, "y": 0, "width": 10, "height": 10, "version": 1, "versionNonce": 1,
+                "index": "a" + "0123456789"[i]} for i in range(10)]
+        post = lambda batch: self.assertEqual(raw(port, "POST", f"/api/whiteboard/boards/{bid}/elements", h, {"client": "h", "elements": batch})[0], 200)
+        post(els)
+
+        def page(**kw):
+            return json.loads(m.ok("board_read", {"format": "elements", "limit": 4, **kw})["content"][0]["text"].split("\n", 1)[1])
+
+        p1 = page()
+        post([{**els[1], "version": 2, "index": "aA"}])                 # e1 to the front
+        p2 = page(offset=p1["next_offset"])
+        post([{**els[9], "version": 2, "index": "Zz"}, {**els[6], "version": 2, "index": "Zy"}])   # e9 and e6 to the back
+        p3 = page(offset=p2["next_offset"])
+        seen = [e["id"] for p_ in (p1, p2, p3) for e in p_["elements"]]
+        self.assertEqual(seen, [f"e{i}" for i in range(10)])
+        self.assertEqual({e["id"]: e["index"] for e in p3["elements"]}, {"e8": "a8", "e9": "Zz"})   # each element still says where it is stacked
+        got = page(ids=["e9", "e1"], limit=10)
+        self.assertEqual([e["id"] for e in got["elements"]], ["e1", "e9"])
+
     def test_cap_result_unit(self):
         mod = _tb_mcp()
         r = mod.cap_result("가" * 200000, {"big": "x" * 10})

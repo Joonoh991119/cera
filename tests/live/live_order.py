@@ -3,6 +3,8 @@
 What used to go wrong: the server handed the board out in the order the elements arrived. A tab that loads a list takes list order
 for stacking order and rewrites every key that disagrees, so the reloaded tab (and anyone who opened the board later) fell back to the
 old order, with a version bump the other tabs never saw. Now a whole board leaves the server in key order (server/zkeys.py stack_order).
+Second part: something written straight to the API without a stacking key, while a tab is open. An open tab used to put it at the
+bottom and a tab that loaded later on top, and neither told the server. Now the server gives it a key on the way in.
 
 The name (live_*.py) keeps it out of unittest discover. It needs Playwright (Python).
     python3 tests/live/live_order.py                      # Chromium
@@ -107,15 +109,16 @@ def main():
             A, B = join(ctx, url, "민수", log), join(ctx, url, "지영", log)
             out["1_loaded_in_drawn_order"] = [e[0] for e in A.evaluate(JS_SCENE)] == ids
             A.click("button.wb-tool[title^='선택']")
-            for eid, times in (("ord-d", 2), ("ord-b", 1)):   # the person sends d back twice, then b back once: d, b, a, c … by keys only
+            # the person sends d back by one twice (a, d, b, c), then brings a forward by one (d, a, b, c): only keys change
+            for eid, key, times in (("ord-d", "ControlOrMeta+BracketLeft", 2), ("ord-a", "ControlOrMeta+BracketRight", 1)):
                 for _ in range(times):
                     A.evaluate("(i) => window.__wbapi.updateScene({appState: {selectedElementIds: {[i]: true}}})", eid)
                     time.sleep(0.3)
-                    A.keyboard.press("ControlOrMeta+BracketLeft")
+                    A.keyboard.press(key)
                     time.sleep(0.6)
             before = A.evaluate(JS_SCENE)
             out["order_after_moves"] = [e[0] for e in before]
-            out["2_person_reordered"] = out["order_after_moves"] not in (ids, []) and len(before) == 4
+            out["2_person_reordered"] = out["order_after_moves"] == ["ord-d", "ord-a", "ord-b", "ord-c"]
             out["3_other_tab_follows"] = agree(A, B)
             time.sleep(1.5)   # let the save land
             with A.expect_response(lambda r: bool(BOARD_URL.search(r.url.split("?")[0])) and r.request.method == "GET") as got:
@@ -130,7 +133,18 @@ def main():
             out["6_tabs_agree_after_reload"] = agree(A, B)
             C = join(ctx, url, "새사람", log)
             out["7_new_tab_agrees"] = C.evaluate(JS_SCENE) == B.evaluate(JS_SCENE) == before
-            out["8_no_page_errors"] = not log
+            # written straight to the API with no key and with a malformed one, while A, B and C are open; D opens afterwards
+            for k in ("no-key", "bad-key"):
+                e = box(k, "a00", 200)
+                if k == "no-key":
+                    del e["index"]
+                post(url, [e])
+            time.sleep(1.5)
+            D = join(ctx, url, "나중", log)
+            a_now, d_now = A.evaluate(JS_SCENE), D.evaluate(JS_SCENE)
+            out["after_keyless"] = a_now
+            out["8_keyless_lands_on_top_everywhere"] = [e[0] for e in a_now][-2:] == ["no-key", "bad-key"] and a_now == d_now == B.evaluate(JS_SCENE)
+            out["9_no_page_errors"] = not log
             br.close()
     finally:
         subprocess.run([sys.executable, str(ROOT / "bin" / "cera"), "stop", sid], env=env, capture_output=True, timeout=60)
@@ -140,7 +154,7 @@ def main():
     checks = {k: v for k, v in out.items() if k[0].isdigit()}
     out["failed"] = [k for k, v in checks.items() if v is not True]
     print(json.dumps(out, ensure_ascii=False, indent=1))
-    return 1 if out["failed"] or len(checks) < 8 else 0
+    return 1 if out["failed"] or len(checks) < 9 else 0
 
 
 if __name__ == "__main__":

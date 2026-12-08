@@ -122,9 +122,9 @@ def keys_after(top: Optional[str], n: int) -> List[str]:
 
 def stack_order(elements) -> list:
     """The elements bottom to top, as open tabs draw them: by key in plain string order, and two elements with the same key by id
-    (tabs settle that tie by id, so the list must too). An element whose key is missing or malformed has no place of its own yet:
-    those go on top, in the order given — a tab that loads the list gives them the next keys above the largest one, which is also
-    what `agentkit` counts on when it picks a key for something new. Returns a new list of the same objects; the input is not changed."""
+    (tabs settle that tie by id, so the list must too). The server gives every element a key on the way in, so one without a valid
+    key only turns up in a board file written before that; those go on top in the order given, which is where the server puts them
+    when it loads the file. Returns a new list of the same objects; the input is not changed."""
     keyed, rest = [], []
     for pos, e in enumerate(elements):
         key = e.get("index") if isinstance(e, dict) else None

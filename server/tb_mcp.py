@@ -558,8 +558,10 @@ def _copy(e):
     return copy.deepcopy(e)
 
 
-def _fetch(c: Conn, bid: str, timeout: float = 30) -> dict:
-    d = c.ok("GET", f"/api/whiteboard/boards/{bid}", timeout=timeout)
+def _fetch(c: Conn, bid: str, timeout: float = 30, arrival: bool = False) -> dict:
+    """The whole board, elements bottom to top. arrival=True: in the order they were first written, which does not change when a person
+    moves something in front or behind — for reading the raw list page by page."""
+    d = c.ok("GET", f"/api/whiteboard/boards/{bid}" + ("?order=arrival" if arrival else ""), timeout=timeout)
     if not isinstance(d, dict):
         raise ToolError(T("보드를 읽지 못했다", "Could not read the board"))
     return d
@@ -866,9 +868,9 @@ class Tools:
     def board_read(self, a):
         c, sid = self.s.conn(a.get("site"))
         bid = self.s.board_id(c, sid, a.get("board"))
-        d = _fetch(c, bid)
-        els = d.get("elements") or []
         fmt = a.get("format", "summary")
+        d = _fetch(c, bid, arrival=fmt == "elements" or bool(a.get("ids")))   # raw elements are read with offset: keep the positions still while people reorder
+        els = d.get("elements") or []
         page = a.get("page")
         if page is not None:
             page = int(_num(page, "page", 1, 10000))

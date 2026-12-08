@@ -68,6 +68,7 @@ def T(ko, en):
 
 
 security = _sibling("security")
+zkeys = _sibling("zkeys")   # loaded here, not on first use: two request threads loading it at once would see a half-made module
 HostRule, HostAllow, Auth, Req = security.HostRule, security.HostAllow, security.Auth, security.Req
 CF_EDGE_HEADERS = ("Cf-Connecting-IP", "Cf-Ray")   # headers Cloudflare's edge always adds; if present, the request came through the tunnel
 HSTS = "max-age=15552000"   # 6 months. includeSubDomains and preload are left out (they could break other names on the user's domain)
@@ -392,6 +393,12 @@ class Board:
             self.meta = d.get("meta", {})
             self.elements = {e["id"]: e for e in d.get("elements", []) if isinstance(e, dict) and e.get("id")}
         self.dirty = False
+        top = ...
+        for i, e in list(self.elements.items()):   # a board saved before keys were given on the way in (see merge)
+            if not zkeys.is_valid_key(e.get("index")):
+                top = zkeys.keys_after(self.top_key() if top is ... else top, 1)[0]
+                self.elements[i] = dict(e, index=top)
+                self.dirty = True
         self.saved_seq = 0      # last event number written to disk; reported as 'saved', separately from ack (received)
         self.save_lock = threading.Lock()
 
@@ -435,17 +442,37 @@ class Board:
         """Every element, bottom to top (call under the lock). `self.elements` keeps arrival order, and a person who moves something in
         front or behind changes only its key; a tab that loads the list would take the list order for the stacking order and re-key
         whatever disagrees — that tab alone would fall back to the old order. So a whole board always leaves the server in key order."""
-        return _sibling("zkeys").stack_order(self.elements.values())
+        return zkeys.stack_order(self.elements.values())
+
+    def top_key(self):
+        """The largest stacking key on the board, None if no element has one (call under the lock)."""
+        keys = [e.get("index") for e in self.elements.values()]
+        return max((k for k in keys if zkeys.is_valid_key(k)), default=None)
 
     def merge(self, elements, client):
-        took = []
+        """Take the elements that win over what the board has, and broadcast them.
+        Every stored element has a stacking key. Tabs always send one; something written straight to the API may not. Left without a key, an
+        open tab and a tab that loads the board later would each make up their own place for it (and neither tells the server), so it gets
+        one here before anyone sees it: the key it had, if this is a new version of an element on the board, otherwise the next key above
+        everything — new things land on top. The version is not touched."""
+        took, top = [], ...
         with self.lock:
             for e in elements[:MAX_ELEMENTS_PER_POST]:
                 if not isinstance(e, dict) or not isinstance(e.get("id"), str) or len(e["id"]) > 64:
                     continue
-                if wins(e, self.elements.get(e["id"])):
-                    self.elements[e["id"]] = e
-                    took.append(e)
+                old = self.elements.get(e["id"])
+                if not wins(e, old):
+                    continue
+                if not zkeys.is_valid_key(e.get("index")):
+                    if old is not None and zkeys.is_valid_key(old.get("index")):
+                        key = old["index"]
+                    else:
+                        key = top = zkeys.keys_after(self.top_key() if top is ... else top, 1)[0]
+                    e = dict(e, index=key)
+                elif top is not ... and e["index"] > top:
+                    top = e["index"]
+                self.elements[e["id"]] = e
+                took.append(e)
             if took:
                 self.dirty = True
                 self.meta["updated_at"] = now()
@@ -1903,8 +1930,8 @@ def make_handler(store: Store, dist: Path, trust_header: str | None, test_user: 
                 return self.send(404, {"error": "no board"})
             sub = m.group(2) or ""
             if sub == "":
-                with b.lock:
-                    els = b.stacked()
+                with b.lock:   # ?order=arrival: the list as stored, for a reader that pages through it (a person reordering must not shift the pages)
+                    els = list(b.elements.values()) if q.get("order") == ["arrival"] else b.stacked()
                 files = sorted(p.name for p in (b.root / "files").glob("*")) if (b.root / "files").is_dir() else []
                 return self.send(200, {"meta": b.meta_public(), "elements": els, "files": files, "seq": b.seq, "pver": b.pver, "epoch": EPOCH})
             if sub == "/poll":
